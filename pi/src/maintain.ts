@@ -20,6 +20,8 @@ export interface MaintenanceResult {
   remembers: { tagPath?: string; text: string }[]
   /** 记忆之间的关系：编号指向提示词里的记忆清单。 */
   relations: { op: 'merge' | 'supersede'; older: number; newer: number }[]
+  /** 把已有记忆归到某个位置：编号指向同一份清单。 */
+  places: { entry: number; tagPath: string }[]
   /** 世界树的整理动作。 */
   tagOps: (
     | { op: 'merge'; from: string; to: string }
@@ -39,11 +41,14 @@ export interface MaintenanceResult {
  * - 只记"下次还用得上"的事实，不要转述对话
  */
 export const MAINTENANCE_RULES = [
-  '你在做一次对话回顾。你会看到最近若干轮对话，以及一份记忆清单与世界树。',
+  '你在做一次对话回顾。你会看到最近若干轮对话、其他会话的归档摘要，以及一份记忆清单与世界树。',
+  '当前会话轮次很少时，仍要根据记忆清单、世界树和其他会话的归档摘要做整理。',
+  '归档摘要是当时的记录。同一件事以更新的摘要和记忆清单里更新的条目为准。已经修好的问题不要再写成遗留。',
   '',
   '输出格式（每行一条，不要其他文字）：',
   'MARK Tn <原因>              ← 这一轮必须原样保留',
   'TAG <标签路径>              ← 新建一个标签（**一次只建一层**）',
+  'PLACE <编号> <标签路径>      ← 把清单里这条已有记忆归到这个位置',
   'MERGE_TAG <旧路径> <新路径>  ← 同义标签合并（深的并到浅的）',
   'PRUNE_TAG <路径>            ← 空枝或只有一条的深层路径，上提到父级',
   'REMEMBER <标签路径> | <一句话事实>   ← 这条值得长期记住，并归到这个标签下',
@@ -62,8 +67,12 @@ export const MAINTENANCE_RULES = [
   '什么时候 REMEMBER（只记下次还用得上的）：',
   '- 稳定的事实：项目名、技术选型、长期偏好、身份信息',
   '- 用户的明确纠正："不是 X，是 Y"',
-  '- 不要记录寒暄、过程、一次性细节、以及已经在上面列出的承诺（那些走 MARK）',
+  '- 不要记录寒暄、过程、一次性细节、测试步骤、会话进度、一次性验证结果，以及已经在上面列出的承诺（那些走 MARK）',
   '- **先看记忆清单**：已有等价内容的不要再写；事实变了就写关系（见下），不要另起一条',
+  '- 已被取代、合并或淡化的原文不要再写成新记忆。下面列出的旧条目只供对照，不能救回成当前有效',
+  '- 清单里已有的未分类条目，用 PLACE 归位，不要再 REMEMBER 一条差不多的',
+  '- 同一位置只放同一件事的现值。WINOME、测试进度、工具结论是不同的事，不要都塞进 `记忆/项目`',
+  '- 位置不够细就先建更具体的一层，例如 `记忆/项目/WINOME`。父级必须已经存在',
   '- **先用现有的标签**（见「世界树」）。能在现有树里找到位置，就不要新建',
   '- 所有标签都挂在根 `记忆` 之下，路径写成 `记忆/…`；漏写前缀系统会自动补',
   '- 新建标签有硬规矩：**父级必须已经存在**，一次只能建一层。要建 `记忆/a/b` 得先有 `记忆/a`，',
@@ -77,11 +86,16 @@ export const MAINTENANCE_RULES = [
   '- PRUNE_TAG：这棵枝下**只有 0～1 条记忆**，说明分得太细，把它上提或并走',
   '- 根节点 `记忆` 永远不能动（代码也会拒绝）；语义确实不同就**别动**——乱合并会把东西塞错地方',
   '',
-  '什么时候写关系（**拿不准就不写**）：',
+  '什么时候写关系（编号必须用清单上印出来的号）：',
   '- SUPERSEDE：「我住在上海」→「我搬到北京了」，同一件事的新旧版本；',
   '  旧的保留可查，但默认检索时要能看出它已被取代',
-  '- MERGE：新记忆把旧记忆的信息全包了，还多了细节',
+  '- 已经过时的结论、已经完成的待办、已经被后来记录否定的问题清单，都要 SUPERSEDE 到更新的说法',
+  '- MERGE：新记忆把旧记忆的信息全包了，还多了细节；同一件事留下多条现值时，并成一条',
   '- 只是话题相关、或两条可以并存，**都不写**。乱合并会把记忆吃掉。',
+  '- 不要用一件无关的新事实去取代另一件旧事实。密钥配置不能被项目介绍顶掉',
+  '- 未分类、或放错位置的条目，用 PLACE 归到合适路径。父级必须已经存在',
+  '- 目标位置已经有另一条有效记忆时，不要 PLACE 过去；先把位置分细',
+  '- 已完成的测试步骤、一次性验证，不要留作当前有效记忆',
   '',
   '什么时候 USED（这是"下行反馈"，决定权重）：',
   '- 只有当回答里**实际体现了这条记忆的内容**（引用了它、按它改了结论）才写',
@@ -92,26 +106,30 @@ export const MAINTENANCE_RULES = [
 ].join('\n')
 
 /**
- * 渲染记忆清单，**按标签叶分组**。
+ * 按标签叶分组后的记忆清单。编号、展示和事后按号执行必须用同一份顺序。
  *
  * 同一叶子下的条目天然互为版本（叶=槽，槽内按时间排序取现值），
  * 分组渲染让它们在模型眼里相邻——重复项不用语义匹配就能被看见。
  * 未挂标签的排到最后，它们彼此无关。
- * @param entries - 待判定的记忆（建议只给 active 的最近若干条）。
  */
-export function renderMemoryList(entries: readonly { text?: string; tag?: string }[]): string {
-  const groups = new Map<string, { text?: string; tag?: string }[]>()
+export function orderMemoryList<T extends { tag?: string }>(entries: readonly T[]): T[] {
+  const groups = new Map<string, T[]>()
   for (const entry of entries) {
     const key = entry.tag ?? '（未分类）'
     const bucket = groups.get(key)
     if (bucket === undefined) groups.set(key, [entry])
     else bucket.push(entry)
   }
-  const ordered = [...groups.entries()].flatMap(([tag, bucket]) =>
-    bucket.map(entry => ({ ...entry, tag })),
-  )
-  return ordered
-    .map((entry, index) => `#${index + 1} [${entry.tag}] ${entry.text ?? ''}`)
+  return [...groups.values()].flat()
+}
+
+/**
+ * 渲染记忆清单，**按标签叶分组**。
+ * @param entries - 待判定的记忆（建议只给 active 的最近若干条）。
+ */
+export function renderMemoryList(entries: readonly { text?: string; tag?: string }[]): string {
+  return orderMemoryList(entries)
+    .map((entry, index) => `#${index + 1} [${entry.tag ?? '（未分类）'}] ${entry.text ?? ''}`)
     .join('\n')
 }
 
@@ -129,6 +147,7 @@ export function parseMaintenance(output: string): MaintenanceResult {
   const tags: string[] = []
   const remembers: MaintenanceResult['remembers'] = []
   const relations: MaintenanceResult['relations'] = []
+  const places: MaintenanceResult['places'] = []
   const tagOps: MaintenanceResult['tagOps'] = []
   const entities: MaintenanceResult['entities'] = []
   const usages: number[] = []
@@ -152,6 +171,13 @@ export function parseMaintenance(output: string): MaintenanceResult {
     const tag = /^TAG\s+(\S+)$/iu.exec(line)
     if (tag !== null) {
       tags.push(tag[1].trim())
+      continue
+    }
+    const place = /^PLACE\s+#?(\d+)\s+(\S+)$/iu.exec(line)
+    if (place !== null) {
+      const entry = Number(place[1])
+      const tagPath = place[2].trim()
+      if (Number.isFinite(entry) && tagPath !== '') places.push({ entry, tagPath })
       continue
     }
     const used = /^USED\s+#?(\d+)$/iu.exec(line)
@@ -188,5 +214,5 @@ export function parseMaintenance(output: string): MaintenanceResult {
       }
     }
   }
-  return { marks, tags, remembers, relations, tagOps, entities, usages }
+  return { marks, tags, remembers, relations, places, tagOps, entities, usages }
 }

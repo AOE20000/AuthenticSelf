@@ -92,6 +92,8 @@ function check(name, ok, detail = '') {
   try {
     const excerpt = await arc.readExcerpt(longFile, 2_000_000, 120)
     check('3  超长片段保留后文关键词', excerpt.includes('星尘-9471') && excerpt.includes('中间省略'), excerpt)
+    const full = await arc.readExcerpt(longFile, 2_000_000, 0)
+    check('3  人侧读取不截断全文', full.includes(longAnswer) && !full.includes('中间省略'), full.slice(0, 40))
   } finally {
     rmSync(longFile, { force: true })
   }
@@ -103,14 +105,33 @@ function check(name, ok, detail = '') {
   const first = s.addNote('sess-note', '星尘测试-9471 蓝鲸发布会')
   const again = s.addNote('sess-note', '星尘测试-9471 蓝鲸发布会')
   const other = s.addNote('sess-other', '星尘测试-9471 蓝鲸发布会')
-  check('4  同会话同文备注不重复写入', first !== undefined && again === first && s.listNotes('星尘').length === 2)
-  check('4  不同会话仍可各写一条', other !== undefined && other !== first)
+  check('4  同会话同文备注不重复写入', first !== undefined && again === first && s.listNotes('星尘').length === 1)
+  check('4  跨会话同文备注也不再另写一条', other === first && s.listNotes('星尘').length === 1)
   const rendered = arc.renderNoteSearch(s.listNotes('星尘'), '星尘', new Map())
   check('4  备注检索带本地时分秒', /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/u.test(rendered), rendered)
-  check('4  相同备注合并成一条，并列出各次时间',
-    (rendered.match(/星尘测试-9471 蓝鲸发布会/gu) ?? []).length === 1
-    && (rendered.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/gu) ?? []).length === 2,
-    rendered)
+  check('4  相同备注只显示一条',
+    (rendered.match(/星尘测试-9471 蓝鲸发布会/gu) ?? []).length === 1, rendered)
+  s.close()
+}
+
+{
+  const { Store } = await import('../src/store.ts')
+  const s = new Store(':memory:', { strict: false })
+  s.addArchiveRefs([
+    { turn: 1, timestamp: 1_000, title: 'S2 关键词', chars: 80, summary: '本轮埋了落霞-8341，后文还有别的记录' },
+    { turn: 2, timestamp: 2_000, title: '另一轮', chars: 80, summary: '本轮埋了落霞-2207，用来对照误命中' },
+  ], 'sess-q.jsonl')
+  const miss = s.searchArchive('落霞-2207')
+  check('5  完整线索不会因公共前缀误中另一条',
+    miss.length === 1 && miss[0].summary.includes('落霞-2207') && !miss[0].summary.includes('落霞-8341'),
+    JSON.stringify(miss))
+  const both = s.searchArchive('迁移 Postgres')
+  check('5  多词线索仍要求每个词都在', both.length === 0)
+  s.addArchiveRefs([
+    { turn: 3, timestamp: 3_000, title: '迁移顺序', chars: 40, summary: '用户要求先迁移 Redis 再迁 Postgres' },
+  ], 'sess-q.jsonl')
+  const phrase = s.searchArchive('迁移 Postgres')
+  check('5  多词都出现时可以命中', phrase.length === 1 && phrase[0].title.includes('迁移顺序'), JSON.stringify(phrase))
   s.close()
 }
 

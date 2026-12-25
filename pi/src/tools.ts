@@ -117,6 +117,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
       const replacement = writeMemory(state.sessionFile, intent.text, {
         origin: 'human',
         salience: 0.7,
+        tagPath: picked.tag,
         reason: 'revise',
       })
       if (replacement === undefined) {
@@ -395,7 +396,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
         }
         const lines = hits.map(hit => {
           const when = localStamp(hit.turnTs)
-          return `[${when}] ${hit.title}\n  ${hit.summary.slice(0, 400)}`
+          return `[${when}] ${hit.title}\n  ${hit.summary}`
         })
         return {
           content: [{

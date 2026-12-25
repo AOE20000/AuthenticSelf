@@ -113,6 +113,7 @@ const METHOD_CAPABILITY = {
   merge: 'relation.write',
   ensureTag: 'relation.write',
   attachTag: 'relation.write',
+  placeTag: 'relation.write',
   mergeTag: 'relation.write',
   pruneTag: 'relation.write',
   addFacet: 'relation.write',
@@ -168,7 +169,7 @@ const READ_METHODS = [
   'getMeta', 'pendingInjections', 'listAnchors', 'listNotes', 'getTrust',
   'listPendingWrites', 'effectiveTrust', 'linkedEntries', 'listChanges',
   'dueChanges', 'verifyAudit', 'recentAudit', 'redactionAudit', 'redactions',
-  'getPlan', 'archiveRefs', 'searchArchive', 'shortArchivePointers', 'scanForSecrets', 'turnMarks',
+  'getPlan', 'archiveRefs', 'searchArchive', 'shortArchivePointers', 'recentArchiveSummaries', 'scanForSecrets', 'turnMarks',
   'entryTags', 'verifyEntryTag',
   'trees', 'treeOf', 'mounts', 'globalPathOf', 'reachableTrees', 'resolveTag',
   'facetsOf', 'listFacets',
@@ -221,7 +222,7 @@ const INTERNAL_METHODS = [
   'guardWrite', 'denyCapability', 'runAuthorized', 'writeAudit', 'withTx',
   'installCapabilityGate', 'verifyCapabilityTable',
   'nextSeq', 'oneHopMinTrust', 'taintMap', 'addMeta', 'auditKey',
-  'backfillEntryTag', 'retagEntryTag', 'treeName', 'treeChainOf', 'isTreeReadonly',
+  'backfillEntryTag', 'retagEntryTag', 'retireRevivedDuplicates', 'treeName', 'treeChainOf', 'isTreeReadonly',
 ] as const
 
 /** 超过这个字符数即判为长条目；注入时优先给短条目让位。 */
@@ -902,6 +903,15 @@ export class Store {
     if (!archiveColumns.some(column => column.name === 'summary')) {
       this.db.exec("ALTER TABLE archive_pointer ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
     }
+    const noteRows = this.db.prepare('SELECT id, text FROM note ORDER BY created ASC, id ASC')
+      .all() as unknown as { id: string; text: string }[]
+    const seenNotes = new Set<string>()
+    const dropNote = this.db.prepare('DELETE FROM note WHERE id = ?')
+    for (const row of noteRows) {
+      if (seenNotes.has(row.text)) dropNote.run(row.id)
+      else seenNotes.add(row.text)
+    }
+    this.retireRevivedDuplicates()
     const docColumns = this.db.prepare('PRAGMA table_info(memory_entry)').all() as unknown as { name: string }[]
     if (!docColumns.some(column => column.name === 'summary')) {
       this.db.exec("ALTER TABLE memory_entry ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
@@ -1602,6 +1612,40 @@ export class Store {
     return entry
   }
 
+  /**
+   * 把已有记忆改挂到新的主标签。维护旁路用它给未分类条目归位。
+   * 附加标签里原来的主标签会换成新位置；其它附加标签保留。
+   * 真正的位置同一时刻只留一条现值：那里已经有别的有效记忆时，这次归位不做。
+   */
+  placeTag(entryId: string, tagPath: string, treeId?: string): boolean {
+    if (treeId !== undefined && treeId !== MAIN_TREE && this.isTreeReadonly(treeId)) return false
+    const resolved = treeId === undefined ? this.resolveTag(tagPath) : undefined
+    if (resolved !== undefined && resolved.readonly) return false
+    const tagId = resolved?.id ?? this.ensureTag(tagPath, treeId ?? MAIN_TREE)
+    if (tagId === undefined) return false
+    const row = this.db.prepare('SELECT tag_id FROM memory_entry WHERE id = ?')
+      .get(entryId) as unknown as { tag_id: string | null } | undefined
+    if (row === undefined) return false
+    if (!isCatchAll(tagPath)) {
+      const occupant = this.activeInSlot(tagPath)
+      if (occupant !== undefined && occupant.id !== entryId) return false
+    }
+    if (row.tag_id === tagId) {
+      this.db
+        .prepare('INSERT OR IGNORE INTO entry_tag (entry_id, tag_id, created) VALUES (?, ?, ?)')
+        .run(entryId, tagId, Date.now())
+      return true
+    }
+    this.db.prepare('UPDATE memory_entry SET tag_id = ? WHERE id = ?').run(tagId, entryId)
+    if (row.tag_id !== null) {
+      this.db.prepare('DELETE FROM entry_tag WHERE entry_id = ? AND tag_id = ?').run(entryId, row.tag_id)
+    }
+    this.db
+      .prepare('INSERT OR IGNORE INTO entry_tag (entry_id, tag_id, created) VALUES (?, ?, ?)')
+      .run(entryId, tagId, Date.now())
+    return true
+  }
+
   /** 为既有条目挂载附加标签（世界树 P-e，只追加不覆盖主标签）。 */
   attachTag(entryId: string, tagPath: string, treeId?: string): boolean {
     if (treeId !== undefined && treeId !== MAIN_TREE && this.isTreeReadonly(treeId)) return false
@@ -1787,9 +1831,19 @@ export class Store {
    * @returns 命中的旧条目，没有则 undefined。
    */
   findSimilar(text: string): MemoryEntry | undefined {
-    const candidate = bigrams(text)
+    const body = text.trim()
+    if (body === '') return undefined
+    // 已被取代、合并或淡化的原文也不能再写成新的 active。
+    const exact = this.db.prepare(`
+      SELECT m.*, t.path AS tag_path FROM memory_entry m LEFT JOIN tag t ON t.id = m.tag_id
+      WHERE m.text = ?
+      ORDER BY CASE m.state WHEN 'active' THEN 0 ELSE 1 END, m.t_start ASC
+      LIMIT 1
+    `).get(body) as unknown as Row | undefined
+    if (exact !== undefined) return toEntry(exact)
+    const candidate = bigrams(body)
     if (candidate.size === 0) return undefined
-    const rows = this.db.prepare("SELECT m.*, t.path AS tag_path FROM memory_entry m LEFT JOIN tag t ON t.id = m.tag_id WHERE m.state = 'active'").all() as unknown as Row[]
+    const rows = this.db.prepare('SELECT m.*, t.path AS tag_path FROM memory_entry m LEFT JOIN tag t ON t.id = m.tag_id').all() as unknown as Row[]
     let best: { row: Row; score: number } | undefined
     for (const row of rows) {
       const other = bigrams(row.text)
@@ -1800,6 +1854,31 @@ export class Store {
       if (score >= 0.82 && (best === undefined || score > best.score)) best = { row, score }
     }
     return best === undefined ? undefined : toEntry(best.row)
+  }
+
+  /**
+   * 维护追补若把已退场条目的原文又写成 active，打开库时把这份复活副本并回历史条目。
+   * 不删正文，只改状态。
+   */
+  private retireRevivedDuplicates(): void {
+    const actives = this.db.prepare("SELECT id, text FROM memory_entry WHERE state = 'active' ORDER BY t_start ASC, id ASC")
+      .all() as unknown as { id: string; text: string }[]
+    const historical = this.db.prepare(`
+      SELECT id FROM memory_entry
+      WHERE text = ? AND id <> ? AND state IN ('superseded', 'merged', 'suppressed')
+      ORDER BY t_start ASC, id ASC LIMIT 1
+    `)
+    const seenActive = new Map<string, string>()
+    for (const row of actives) {
+      const prior = historical.get(row.text, row.id) as unknown as { id: string } | undefined
+      if (prior !== undefined) {
+        this.merge(row.id, prior.id)
+        continue
+      }
+      const kept = seenActive.get(row.text)
+      if (kept !== undefined) this.merge(row.id, kept)
+      else seenActive.set(row.text, row.id)
+    }
   }
 
   /**
@@ -2689,8 +2768,8 @@ export class Store {
   addNote(sessionFile: string, text: string): string | undefined {
     const body = text.trim()
     if (body === '' || sessionFile === '') return undefined
-    const existing = this.db.prepare('SELECT id FROM note WHERE session_file = ? AND text = ?')
-      .get(sessionFile, body) as unknown as { id: string } | undefined
+    const existing = this.db.prepare('SELECT id FROM note WHERE text = ? ORDER BY created ASC')
+      .get(body) as unknown as { id: string } | undefined
     if (existing !== undefined) return existing.id
     this.counter += 1
     const id = `n-${Date.now().toString(36)}-${this.counter}`
@@ -3534,6 +3613,19 @@ export class Store {
     }))
   }
 
+  /** 最近若干轮归档摘要，供维护旁路整理其他会话留下的记录。 */
+  recentArchiveSummaries(limit = 30): { turnTs: number; title: string; summary: string; sessionFile: string }[] {
+    const rows = this.db
+      .prepare("SELECT turn_ts, title, summary, session_file FROM archive_pointer WHERE summary <> '' ORDER BY turn_ts DESC LIMIT ?")
+      .all(limit) as unknown as { turn_ts: number; title: string; summary: string; session_file: string }[]
+    return rows.map(row => ({
+      turnTs: Number(row.turn_ts),
+      title: row.title,
+      summary: row.summary,
+      sessionFile: row.session_file,
+    }))
+  }
+
   /** 全部归档指针（默认上限 5000，供分阶段下钻）。 */
   archiveRefs(limit = 5000): { turnTs: number; title: string; chars: number; sessionFile: string }[] {
     const rows = this.db
@@ -3768,27 +3860,19 @@ export class Store {
    * @param limit - 最多几条。
    */
   searchArchive(cue: string, limit = 3, scanLimit = 2000): { turnTs: number; title: string; summary: string; sessionFile: string; score: number }[] {
-    // 中文没有空格：拉丁词按空格切，CJK 用二元组（与召回同一套口径）
-    const lower = cue.toLowerCase()
-    const words = [
-      ...lower.split(/[^\p{Script=Han}\p{L}\p{N}]+/u).filter(word => word.length >= 2),
-      ...(() => {
-        const han = lower.replace(/[^\p{Script=Han}]+/gu, ' ')
-        const grams: string[] = []
-        for (const run of han.split(' ')) {
-          for (let index = 0; index + 2 <= run.length; index += 1) grams.push(run.slice(index, index + 2))
-        }
-        return grams
-      })(),
-    ]
+    // 先认整句；整句对不上时，要求线索里的每个词都出现。
+    // 只凭「落霞」这种公共前缀命中，会把 落霞-8341 错当成 落霞-2207。
+    const lower = cue.trim().toLowerCase()
+    const words = lower.split(/[^\p{Script=Han}\p{L}\p{N}]+/u).filter(word => word.length >= 2)
     const rows = this.db
       .prepare("SELECT turn_ts, title, summary, session_file FROM archive_pointer WHERE summary <> '' ORDER BY turn_ts DESC LIMIT ?")
       .all(scanLimit) as unknown as { turn_ts: number; title: string; summary: string; session_file: string }[]
     return rows
       .map(row => {
         const haystack = `${row.title}\n${row.summary}`.toLowerCase()
-        let score = 0
-        for (const word of words) if (haystack.includes(word)) score += 1
+        const exact = lower !== '' && haystack.includes(lower)
+        const allWords = words.length > 0 && words.every(word => haystack.includes(word))
+        const score = exact ? words.length + 2 : allWords ? words.length : 0
         return {
           turnTs: Number(row.turn_ts),
           title: row.title,

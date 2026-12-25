@@ -57,9 +57,9 @@ export function formatOriginBreakdown(counts: Record<string, number>): string {
 /**
  * 列表回执的一行。
  * @param item - 积压条目。
- * @param width - 正文截断长度。
+ * @param width - 正文截断长度。0 表示不截断，给人看全文。
  */
-export function formatPendingLine(item: PendingLike, width = 40): string {
-  const text = item.text.length > width ? `${item.text.slice(0, width)}…` : item.text
+export function formatPendingLine(item: PendingLike, width = 0): string {
+  const text = width > 0 && item.text.length > width ? `${item.text.slice(0, width)}…` : item.text
   return `${item.id}  ${item.origin}  ${text}`
 }

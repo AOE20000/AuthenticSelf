@@ -37,7 +37,7 @@ import {
   type InjectionPolicy,
   type UsageLike,
 } from './compress'
-import { MAINTENANCE_RULES, parseMaintenance, renderMemoryList, renderTagTree } from './maintain'
+import { MAINTENANCE_RULES, orderMemoryList, parseMaintenance, renderMemoryList, renderTagTree } from './maintain'
 import { l0Digest, renderAnchors } from './anchors'
 import { DIGEST_RULES, DOC_RULES, parseDigest, parseDocVerdict } from './digest'
 import { WRAPUP_RULES, parseWrapup } from './wrapup'
@@ -123,6 +123,8 @@ interface State {
   userTurns: number
   /** 攒到下一次 settle 时执行维护。 */
   pendingMaintenance: boolean
+  /** 最近一次看到的会话消息，供手动触发维护旁路。 */
+  lastMessages: unknown[]
   /**
    * 当前会话文件——信任等级与积压的挂载点。
    * 在 `context` / `agent_before_settle` 里刷新：收尾相（`runWrapup`）只有事件没有 ctx，
@@ -343,6 +345,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     lastViewAt: 0,
     userTurns: 0,
     pendingMaintenance: false,
+    lastMessages: [],
     sessionFile: '',
     frozen: false,
     policy: 'normal',
@@ -437,6 +440,34 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         return { ok: false, ms: Date.now() - started, reason: '旁路没有给出可用回复。' }
       }
       return { ok: true, reply, ms: Date.now() - started }
+    },
+    runMaintenance: async (ctx: unknown) => {
+      const started = Date.now()
+      state.sessionFile = sessionFileOf(ctx)
+      const key = process.env.AS_BYPASS_API_KEY ?? process.env.DEEPSEEK_API_KEY
+      if (key === undefined || key === '') {
+        return { ok: false, ms: Date.now() - started, reason: '还没有配置旁路密钥。' }
+      }
+      state.pendingMaintenance = false
+      const entry = await runMaintenance(state.lastMessages, { force: true }) as { unavailable?: boolean; data?: Record<string, number> } | undefined
+      if (entry !== undefined && entry.unavailable === true) {
+        return { ok: false, ms: Date.now() - started, reason: '维护旁路没有给出可用回复。' }
+      }
+      if (entry === undefined) {
+        asAudit.appendAudit('as/maint', { manual: true, marked: 0, remembered: 0 })
+        return { ok: true, ms: Date.now() - started, marked: 0, remembered: 0, tagged: 0, related: 0, placed: 0, faceted: 0 }
+      }
+      asAudit.appendAudit('as/maint', { manual: true, ...(entry.data ?? {}) })
+      return {
+        ok: true,
+        ms: Date.now() - started,
+        marked: Number(entry.data?.marked ?? 0),
+        remembered: Number(entry.data?.remembered ?? 0),
+        tagged: Number(entry.data?.tagged ?? 0),
+        related: Number(entry.data?.related ?? 0),
+        placed: Number(entry.data?.placed ?? 0),
+        faceted: Number(entry.data?.faceted ?? 0),
+      }
     },
   })
   const gate = new PhaseGate()
@@ -607,7 +638,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
   function writeMemory(
     sessionFile: string,
     text: string,
-    options: { origin: 'user' | 'model' | 'human'; tagPath?: string; salience?: number; reason?: string },
+    options: { origin: 'user' | 'model' | 'human'; tagPath?: string; salience?: number; reason?: string; replaceSlot?: boolean },
   ): string | undefined {
     if (store.getTrust(sessionFile) === 'untrusted') {
       // 数一次已是上限？——不新增 store 方法：listPendingWrites 只返回 pending 行
@@ -628,7 +659,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         sessionFile,
         text,
         origin: options.origin,
-        tagPath: options.tagPath,
+        tagPath: options.tagPath ?? '其他',
         salience: options.salience,
         reason: options.reason,
       })
@@ -640,21 +671,29 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       })
       return undefined
     }
-    const { entry, superseded } = asMemory.addInSlot(text, {
+    const tagPath = options.tagPath ?? '其他'
+    const writeOptions = {
       origin: options.origin,
       salience: options.salience,
-      tagPath: options.tagPath,
+      tagPath,
       // 会话 id 一并落库：`seq` 按会话递增、`B4` 的污点传播要按会话聚合，
       // 两者都靠这个字段（记录 34）。
       sessionId: sessionKey(sessionFile),
-    })
+    }
+    // 维护补记只负责留下事实。同槽取代交给后面的显式 SUPERSEDE，避免不同事实互相顶掉。
+    if (options.replaceSlot === false) {
+      const entry = asMemory.add(text, writeOptions)
+      state.written.push(entry.id)
+      return entry.id
+    }
+    const { entry, superseded } = asMemory.addInSlot(text, writeOptions)
     state.written.push(entry.id)
     if (superseded !== undefined) {
       state.pendingAudit.push({
         type: 'custom',
         customType: 'as/slot_supersede',
         // 只记槽名与两条 id：正文在库里，审计不该长成第二份副本
-        data: { slot: superseded.tag ?? options.tagPath ?? '', from: superseded.id, to: entry.id },
+        data: { slot: superseded.tag ?? tagPath, from: superseded.id, to: entry.id },
       })
     }
     return entry.id
@@ -899,6 +938,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
   pi.on('context', async (event, ctx) => {
     // 信任与积压挂在会话上：这里每请求刷新一次，收尾相（无 ctx）才有得用
     state.sessionFile = sessionFileOf(ctx)
+    state.lastMessages = Array.isArray(event.messages) ? [...event.messages] : state.lastMessages
     // 计划区：每次请求刷新（步骤会完成），原地替换不堆积
     const planned = withPlan(event.messages, store.getPlan(sessionKey(state.sessionFile)))
     const messagesWithPlan = planned ?? (event.messages as unknown[])
@@ -1353,38 +1393,57 @@ export default function authenticSelf(pi: ExtensionAPI): void {
    * @param messages - 当前会话消息。
    * @returns 一条审计条目；什么都没判出来时为 undefined。
    */
-  async function runMaintenance(messages: readonly unknown[]): Promise<unknown | undefined> {
+  async function runMaintenance(messages: readonly unknown[], options: { force?: boolean } = {}): Promise<unknown | undefined> {
     const turns = segmentTurns(messages, { keepRecent: 0 })
     const window = turns.slice(-maintWindow)
-    if (window.length < 2) return undefined
+    if (window.length < 2 && options.force !== true) return undefined
+    const archives = options.force === true ? store.recentArchiveSummaries(30) : []
 
-    // 整理清单同时纳入最近注入过的、本轮召回的、一直比较重要的，以及最近写下的
+    // 整理清单同时纳入最近注入过的、本轮召回的、一直比较重要的，以及最近写下的。
+    // 手动强制维护时列出全部仍有效条目，避免窗口截断后旧结论整理不到。
     const active = store.list().filter(entry => entry.state === 'active')
     const byId = new Map(active.map(entry => [entry.id, entry]))
-    const listed: typeof active = []
+    const collected: typeof active = []
     const listedSeen = new Set<string>()
     const pushListed = (id: string) => {
       const entry = byId.get(id)
       if (entry === undefined || listedSeen.has(id)) return
       listedSeen.add(id)
-      listed.push(entry)
+      collected.push(entry)
     }
     for (const item of store.pendingInjections(20)) pushListed(item.id)
     for (const id of state.lastRecalled) pushListed(id)
-    for (const entry of [...active].sort((left, right) => right.salience - left.salience).slice(0, maintMemoryWindow)) {
+    const memoryCap = options.force === true ? active.length : maintMemoryWindow
+    for (const entry of [...active].sort((left, right) => right.salience - left.salience).slice(0, memoryCap)) {
       pushListed(entry.id)
     }
-    for (const entry of active.slice(0, maintMemoryWindow)) pushListed(entry.id)
+    for (const entry of active.slice(0, memoryCap)) pushListed(entry.id)
+    const listed = orderMemoryList(collected)
     const tagPaths = store.tagStats().map(stat => `${stat.path}(${stat.count})`)
     const twigs = store.onceTwigs()
     // 下行反馈：最近被注入过的记忆，判有没有真的被用上（用到才涨权重）
     const injected = store.pendingInjections(10)
     const anchors = store.listAnchors('L1')
     const transcript = [
-      renderBatch(messages, window),
+      window.length > 0 ? renderBatch(messages, window) : '（当前会话还没有可回顾的轮次）',
+      '',
+      '其他会话留下的归档摘要（用来整理世界树和补记，不按当前会话轮数限制）：',
+      archives.length > 0
+        ? archives.map((item, index) => `#A${index + 1} ${item.title}｜${item.summary.slice(0, 240)}`).join('\n')
+        : '（无）',
       '',
       '记忆清单（可引用编号）：',
       listed.length > 0 ? renderMemoryList(listed) : '（空）',
+      '',
+      '最近被取代或合并的条目（只供对照，不要把原文再写成新的当前记忆）：',
+      (() => {
+        const displaced = store.list()
+          .filter(entry => entry.state === 'superseded' || entry.state === 'merged')
+          .slice(0, 15)
+        return displaced.length > 0
+          ? displaced.map(entry => `- ${entry.text}`).join('\n')
+          : '（无）'
+      })(),
       '',
       '身份锚点（L1）——描述它们的轮次必须 MARK，不能漏：',
       anchors.length > 0 ? anchors.map(anchor => `- ${anchor.text}`).join('\n') : '（无）',
@@ -1403,9 +1462,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
 
     const budget = AbortSignal.timeout(numEnv('AS_MAINT_TIMEOUT', 20000, { min: 100, int: true }))
     const text = await summarize(transcript, MAINTENANCE_RULES, budget)
-    if (text === undefined) return undefined
+    if (text === undefined) return { unavailable: true }
 
-    const { marks, tags, tagOps, remembers, relations, entities } = parseMaintenance(text)
+    const { marks, tags, tagOps, remembers, relations, places, entities } = parseMaintenance(text)
     // 判用已挪到 turn 末的收尾调用（每轮一次，比这里每 N 轮更及时）
     let used = 0
     // 不受信任 = 可读不可写（02 §5.3）：下面三类改的是共享的记忆/标签结构，
@@ -1438,10 +1497,16 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       }
     }
 
-    // 先建标签（一次一层，父级不存在会被 ensureTag 拒掉），再写记忆
+    // 先建标签（一次一层，父级不存在会被 ensureTag 拒掉），再归位、再写记忆
     let tagged = 0
     for (const path of writable ? tags : []) {
       if (asRelation.ensureTag(path) !== undefined) tagged += 1
+    }
+    let placed = 0
+    for (const place of writable ? places : []) {
+      const target = listed[place.entry - 1]
+      if (target === undefined) continue
+      if (asRelation.placeTag(target.id, place.tagPath)) placed += 1
     }
     // 索引化提案（records/38）：维护旁路只产出 proposed，待人 `/as 索引 批准` 升格
     let faceted = 0
@@ -1467,11 +1532,17 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       // 而模型的误判会随模型更新自然恢复。代价是偶尔多一条，可接受。
       if (store.findSimilar(fact.text) !== undefined) continue
       const before = state.overflowDropped
+      let tagPath = fact.tagPath ?? '其他'
+      const leaf = tagPath.split('/').filter(part => part !== '').pop() ?? ''
+      if (leaf !== '其他' && leaf !== '未分类' && store.activeInSlot(tagPath) !== undefined) {
+        tagPath = '其他'
+      }
       const id = writeMemory(state.sessionFile, fact.text, {
         origin: 'model',
         salience: 0.6,
-        tagPath: fact.tagPath ?? '其他',
+        tagPath,
         reason: 'maintenance',
+        replaceSlot: false,
       })
       if (id === undefined) {
         if (state.overflowDropped === before) queued += 1
@@ -1484,12 +1555,12 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     const overflowed = state.overflowDropped
     state.overflowDropped = 0
 
-    if (marked === 0 && tagged === 0 && remembered === 0 && related === 0 && faceted === 0 && used === 0 && queued === 0 && overflowed === 0) return undefined
-    if (debug) process.stderr.write(`[as] maintain: mark ${marked}, tag ${tagged}, facet ${faceted}, remember ${remembered}, queued ${queued}, overflowed ${overflowed}, relate ${related}, used ${used}/${injected.length}\n`)
+    if (marked === 0 && tagged === 0 && remembered === 0 && related === 0 && placed === 0 && faceted === 0 && used === 0 && queued === 0 && overflowed === 0) return undefined
+    if (debug) process.stderr.write(`[as] maintain: mark ${marked}, tag ${tagged}, place ${placed}, facet ${faceted}, remember ${remembered}, queued ${queued}, overflowed ${overflowed}, relate ${related}, used ${used}/${injected.length}\n`)
     return {
       type: 'custom',
       customType: 'as/maint',
-      data: { marked, tagged, faceted, remembered, queued, overflowed, related, tagMoved, used, window: window.length },
+      data: { marked, tagged, placed, faceted, remembered, queued, overflowed, related, tagMoved, used, window: window.length },
     }
   }
 
@@ -1720,6 +1791,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     }
 
     const contextMessages = (event.context as { contextMessages?: unknown[] } | undefined)?.contextMessages ?? []
+    if (contextMessages.length > 0) state.lastMessages = [...contextMessages]
 
     // 冷却到期的获批改动在这里落库：**审批者判、代码执行、人可撤销**
     const turnTotal = Number(store.getMeta('turn_total') ?? 0)
@@ -1739,7 +1811,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       state.pendingMaintenance = false
       asAudit.setMeta('maint_last', String(segmentTurns(contextMessages, { keepRecent: 0 }).length))
       const entry = await runMaintenance(contextMessages)
-      if (entry !== undefined) audit.push(entry)
+      if (entry !== undefined && !(entry as { unavailable?: boolean }).unavailable) audit.push(entry)
 
       // 权重跟维护同一节拍：它是"慢变量"（按天算），不必每步查库；
       // 每 N 轮一次已经比"每天一次"更勤。
@@ -1928,6 +2000,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
           const replacement = writeMemory(state.sessionFile, intent.text, {
             origin: 'human',
             salience: 0.7,
+            tagPath: picked.tag,
             reason: 'revise',
           })
           if (replacement !== undefined) asSupersede.supersede(picked.id, replacement)

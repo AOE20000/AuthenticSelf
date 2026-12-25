@@ -32,8 +32,9 @@ check('12 空统计渲染', formatOriginBreakdown({}) === '（无）')
 check('13 空来源归到（未知）', countByOrigin([{ id: 'x', origin: '', text: 't' }])['(未知)'] === 1)
 
 const line = formatPendingLine({ id: 'w-9', origin: 'user', text: 'x'.repeat(60) })
-check('14 长正文截断加省略号', line.includes('…') && line.length < 80, line.slice(0, 40))
+check('14 默认给人看全文，不截断', line.endsWith('x'.repeat(60)) && !line.includes('…'), line.slice(0, 40))
 check('15 短正文不截断', formatPendingLine({ id: 'w-8', origin: 'user', text: '短' }).endsWith('短'))
+check('16 需要时仍可按宽度截断', formatPendingLine({ id: 'w-9', origin: 'user', text: 'x'.repeat(60) }, 40).includes('…'))
 
 const failed = results.filter(item => !item.ok)
 console.log(`\n==== ${results.length - failed.length}/${results.length} 通过 ====`)

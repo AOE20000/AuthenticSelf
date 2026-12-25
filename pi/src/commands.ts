@@ -6,7 +6,7 @@
 
 import { existsSync } from 'node:fs'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { ARCHIVE_EXCERPT_CHARS, TIME_KEY_HELP, grainOf, localStamp, readExcerpt, renderArchiveView, renderNoteSearch } from './archive'
+import { TIME_KEY_HELP, grainOf, localStamp, readExcerpt, renderArchiveView, renderNoteSearch } from './archive'
 import { countByOrigin, filterByOrigin, formatOriginBreakdown, formatPendingLine } from './pending'
 import { defaultDbPath, listProfiles, normalizeProfileName, profileDbPath } from './profile'
 import { scrubSecrets } from './redact'
@@ -29,6 +29,18 @@ export interface CommandsDeps {
   }
   /** 直接问记忆旁路（阻塞）。只取回原文，不执行裁决。 */
   askBypass: (text: string) => Promise<{ ok: boolean; reply?: string; ms: number; reason?: string }>
+  /** 立刻跑一次维护旁路，并执行它的裁决。 */
+  runMaintenance: (ctx: unknown) => Promise<{
+    ok: boolean
+    ms: number
+    reason?: string
+    marked?: number
+    remembered?: number
+    tagged?: number
+    related?: number
+    placed?: number
+    faceted?: number
+  }>
 }
 
 const HELP = [
@@ -36,11 +48,12 @@ const HELP = [
   '',
   '【查看】',
   '上下文视图：/as 视图 — 查看上次压缩后主 AI 实际接收的上下文',
-  '记忆列表：/as 记忆 — 列出记忆库条目',
+  '记忆列表：/as 记忆 [全部] — 列出当前有效记忆全文；加「全部」才含已取代、已合并的条目',
   '归档检索：/as 归档 [时间或备注] — 按时间或备注检索旧对话',
   '会话备注：/as 备注 [文字] — 添加或列出当前会话备注',
   '审计链：/as 审计 — 查看操作记录并校验完整性',
   '旁路探测：/as 旁路 [文字] — 测试记忆旁路（阻塞）可用性，不执行裁决',
+  '维护整理：/as 维护 — 强制跑一次维护旁路，整理记忆和世界树',
   '',
   '【身份变更】',
   '身份变更：/as 变更 — 列出待审批的身份修改',
@@ -176,6 +189,10 @@ function aliasOf(head: string): string {
     'scrub-scan': 'scrub',
     'as-scrub-scan': 'scrub',
     'as-scrub': 'scrub',
+    维护: 'maintain',
+    维护整理: 'maintain',
+    maintain: 'maintain',
+    'as-maintain': 'maintain',
     帮助: 'help',
     help: 'help',
     列表: 'list',
@@ -221,7 +238,7 @@ function verbOf(raw: string): string {
 export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
   const {
     store, asTrust, asAnchor, asAudit, asTree, asRelation,
-    pendingMax, sessionFileOf, sessionKey, notify, state, askBypass,
+    pendingMax, sessionFileOf, sessionKey, notify, state, askBypass, runMaintenance,
   } = deps
 
   async function showView(ctx: unknown): Promise<void> {
@@ -252,18 +269,37 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
     notify(ctx, [`记忆旁路（阻塞）可用（${result.ms} ms）。这次只问不执行。`, result.reply ?? ''].join('\n'), 'info')
   }
 
-  async function showMemory(ctx: unknown): Promise<void> {
-    const entries = store.list()
-    if (entries.length === 0) {
+  async function triggerMaintenance(ctx: unknown): Promise<void> {
+    const result = await runMaintenance(ctx)
+    if (!result.ok) {
+      notify(ctx, `维护旁路没有跑成。${result.reason ?? '没有拿到结果。'}（${result.ms} ms）`, 'warn')
+      return
+    }
+    notify(ctx, [
+      `维护旁路已跑完（${result.ms} ms）。`,
+      `打标 ${result.marked ?? 0} 轮，补记 ${result.remembered ?? 0} 条，新建标签 ${result.tagged ?? 0} 个，归位 ${result.placed ?? 0} 条，整理关系 ${result.related ?? 0} 条，实体提案 ${result.faceted ?? 0} 条。`,
+    ].join('\n'), 'info')
+  }
+
+  async function showMemory(ctx: unknown, rest = ''): Promise<void> {
+    const all = store.list()
+    if (all.length === 0) {
       notify(ctx, '记忆库是空的', 'info')
       return
     }
-    const lines = entries.slice(0, 20).map(entry => {
+    const showAll = rest.trim() === '全部' || rest.trim().toLowerCase() === 'all'
+    const entries = showAll ? all : all.filter(entry => entry.state === 'active')
+    if (entries.length === 0) {
+      notify(ctx, `当前没有仍有效的记忆。库里另有 ${all.length} 条已取代、已合并或已淡化的记录，可用 /as 记忆 全部 查看。`, 'info')
+      return
+    }
+    const lines = entries.map(entry => {
       const tail = entry.replacedBy === undefined ? '' : ` → ${entry.replacedBy}`
       const doc = entry.docVerdict === 'doc' ? `  ※建议转存文档（${entry.docReason || '未给理由'}）` : ''
-      return `${entry.id} ${entry.state.padEnd(10)} [${entry.tag ?? '未分类'}] ${entry.text.slice(0, 36)}${tail}${doc}`
+      return `${entry.id} ${entry.state.padEnd(10)} [${entry.tag ?? '未分类'}] ${entry.text}${tail}${doc}`
     })
-    notify(ctx, [`记忆库（${entries.length} 条 / ${store.tagPaths().length} 个标签，显示前 20）`, ...lines].join('\n'), 'info')
+    const hidden = showAll ? '' : `；另有 ${all.length - entries.length} 条非当前有效，可用 /as 记忆 全部 查看`
+    notify(ctx, [`记忆库（${entries.length} 条${showAll ? '' : '当前有效'} / ${store.tagPaths().length} 个标签${hidden}）`, ...lines].join('\n'), 'info')
   }
 
   async function setUntrusted(ctx: unknown): Promise<void> {
@@ -303,7 +339,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
     const byId = new Map(entries.map(entry => [entry.id, entry]))
     const lines = hits.map(hit => {
       const entry = byId.get(hit.id)
-      const preview = scrubSecrets(entry?.text ?? '').text.slice(0, 48)
+      const preview = scrubSecrets(entry?.text ?? '').text
       return `${hit.id}  [${hit.kinds.join(',')}]  ${preview}`
     })
     notify(ctx, [
@@ -463,7 +499,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
       : `⚠️ 链断裂于第 ${check.brokenAt ?? '?'} 条：${check.reason ?? '未知原因'}`
     const rows = store.recentAudit(12).map(row => {
       const when = localStamp(row.at).slice(5)
-      return `${String(row.seq).padStart(4)} ${when} ${row.kind.padEnd(20)} ${row.data.slice(0, 60)}`
+      return `${String(row.seq).padStart(4)} ${when} ${row.kind.padEnd(20)} ${row.data}`
     })
     notify(ctx, [`审计链：${health}`, ...rows].join('\n'), check.ok ? 'info' : 'warn')
   }
@@ -482,7 +518,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
       notify(ctx, renderNoteSearch(store.listNotes(), key, counts), 'info')
       return
     }
-    notify(ctx, await renderArchiveView(refs, key, ref => readExcerpt(ref.sessionFile, ref.turnTs, ARCHIVE_EXCERPT_CHARS)), 'info')
+    notify(ctx, await renderArchiveView(refs, key, ref => readExcerpt(ref.sessionFile, ref.turnTs, 0)), 'info')
   }
 
   async function handleNote(args: string, ctx: unknown): Promise<void> {
@@ -701,8 +737,12 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
         await probeBypass(rest, ctx)
         return
       }
+      if (action === 'maintain') {
+        await triggerMaintenance(ctx)
+        return
+      }
       if (action === 'memory') {
-        await showMemory(ctx)
+        await showMemory(ctx, rest)
         return
       }
       if (action === 'untrust') {

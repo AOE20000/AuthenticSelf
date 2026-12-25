@@ -315,7 +315,8 @@ export async function readExcerpt(sessionFile: string, turnTs: number, maxChars 
   }
   if (parts.length === 0) return unrecoverable('range-empty', localStamp(turnTs))
   const joined = parts.join('\n')
-  if (joined.length <= maxChars) return joined
+  // maxChars <= 0 表示人侧读取，不截断。主 AI 仍走默认上限。
+  if (maxChars <= 0 || joined.length <= maxChars) return joined
   // 超长时保留开头和结尾，避免关键词只出现在后文时既搜得到摘要、片段里却看不到。
   const head = Math.max(1, Math.floor(maxChars * 0.6))
   const tail = Math.max(1, maxChars - head)

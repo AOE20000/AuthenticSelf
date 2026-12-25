@@ -333,6 +333,7 @@ try {
       check('3a3 /as 不带参数列出中文命令名与直接说明',
         h.notifications.some(n =>
           n.msg.includes('上下文视图：/as 视图 — ')
+          && n.msg.includes('维护整理：/as 维护 — ')
           && n.msg.includes('批准变更：/as 变更 批准 <id> — ')
           && n.msg.includes('待审写入：/as 写入 [来源] — ')
           && !n.msg.includes('上下文视图    /as 视图')),
@@ -443,6 +444,13 @@ try {
           h.notifications.some(n => n.msg.includes('记忆旁路（阻塞）可用') && n.msg.includes('只问不执行')),
           h.notifications.map(n => n.msg).join('\n'))
 
+        h.notifications.length = 0
+        await runAs(h, '维护', ctx)
+        check('4a1 当前会话不够两轮时 /as 维护仍强制执行',
+          h.notifications.some(n => n.msg.includes('维护旁路已跑完'))
+          && !h.notifications.some(n => n.msg.includes('不够两轮')),
+          h.notifications.map(n => n.msg).join('\n'))
+
         const contextMessages = [
           { role: 'user', content: '之前定的持久化架构是什么' },
           { role: 'assistant', content: '我来看看既有记录。' },
@@ -478,6 +486,12 @@ try {
         await runAs(h, `索引 批准 ${fMatch?.[0] ?? ''}`, ctx)
         check('4d /as 索引 批准 升格提案',
           h.notifications.some(n => n.msg.includes('已升格')))
+
+        h.notifications.length = 0
+        await runAs(h, '维护', ctx)
+        check('4f /as 维护 立刻跑维护旁路并回报结果',
+          h.notifications.some(n => n.msg.includes('维护旁路已跑完') && n.msg.includes('打标')),
+          h.notifications.map(n => n.msg).join('\n'))
 
         await h.emit('session_shutdown', {}, ctx)
 
@@ -551,6 +565,91 @@ try {
         const verify = new Store(db, { strict: false })
         try {
           check('5c 库里没有被代码预筛写下的计划', verify.getPlan(sessionFile) === undefined)
+        } finally {
+          verify.close()
+        }
+      })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  }
+
+  // ── 6. 维护清单编号必须与展示顺序一致，并能把未分类条目归位 ────
+  {
+    const { db, sessionFile } = newDb('maintain-order.db')
+    const seed = new Store(db, { strict: false })
+    let oldId = ''
+    let newId = ''
+    let looseId = ''
+    try {
+      seed.ensureTag('记忆/项目')
+      oldId = seed.add('旧结论：跨会话备注仍会重复', {
+        origin: 'model', salience: 0.9, tagPath: '记忆/项目',
+      }).id
+      looseId = seed.add('未分类的测试过程记录', { origin: 'model', salience: 0.8 }).id
+      newId = seed.add('新结论：相同备注只保留一条', {
+        origin: 'model', salience: 0.7, tagPath: '记忆/项目',
+      }).id
+    } finally {
+      seed.close()
+    }
+
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      const sys = body.messages?.[0]?.content ?? ''
+      const user = body.messages?.[1]?.content ?? ''
+      let reply = '（无输出）'
+      if (sys.includes('PLACE <编号>')) {
+        const lines = String(user).split('\n')
+        const numOf = text => {
+          const line = lines.find(item => item.includes(text))
+          const match = /^#(\d+)/u.exec(line ?? '')
+          return match?.[1] ?? ''
+        }
+        const older = numOf('旧结论：跨会话备注仍会重复')
+        const newer = numOf('新结论：相同备注只保留一条')
+        const loose = numOf('未分类的测试过程记录')
+        reply = [
+          older !== '' && newer !== '' ? `SUPERSEDE ${older} ${newer}` : '',
+          loose !== '' ? `PLACE ${loose} 记忆/其他` : '',
+        ].filter(Boolean).join('\n')
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    try {
+      await withEnv({
+        AS_ENABLED: '1',
+        AS_DB: db,
+        AS_BYPASS_API_KEY: 'sk-mock-key-for-maintain-order',
+      }, async () => {
+        const h = createHarness()
+        authenticSelf(h.pi)
+        const ctx = makeCtx(sessionFile, { tokens: 1000, contextWindow: 100000, percent: 0.01 }, h.notifications)
+        await h.emit('session_start', {}, ctx)
+        h.notifications.length = 0
+        await runAs(h, '维护', ctx)
+        check('6a /as 维护 回报归位',
+          h.notifications.some(n => n.msg.includes('维护旁路已跑完') && n.msg.includes('归位')),
+          h.notifications.map(n => n.msg).join('\n'))
+        await h.emit('session_shutdown', {}, ctx)
+
+        const verify = new Store(db, { strict: false })
+        try {
+          const rows = verify.list()
+          const oldRow = rows.find(item => item.id === oldId)
+          const newRow = rows.find(item => item.id === newId)
+          const looseRow = rows.find(item => item.id === looseId)
+          check('6b 维护按展示编号取代旧结论，而不是按收集顺序误伤别的条目',
+            oldRow?.state === 'superseded' && oldRow?.replacedBy === newId && newRow?.state === 'active',
+            JSON.stringify({ old: oldRow, neu: newRow }))
+          check('6c 未分类条目被归到指定位置',
+            looseRow?.tag === '记忆/其他',
+            JSON.stringify(looseRow))
         } finally {
           verify.close()
         }
