@@ -65,38 +65,59 @@ export const INTENT_RULES = [
  * @param output - 旁路原文。
  */
 export function parseIntent(output: string): IntentResult {
+  return parseIntents(output)[0] ?? { kind: 'none' }
+}
+
+/** 从多行旁路输出里取出全部交涉动作。`NONE` 与坏行丢掉。 */
+export function parseIntents(output: string): IntentResult[] {
+  const found: IntentResult[] = []
   for (const rawLine of output.split('\n')) {
     const line = rawLine.trim()
     if (line === '') continue
     const forget = /^FORGET\s+#?(\d+)$/iu.exec(line)
-    if (forget !== null) return { kind: 'forget', index: Number(forget[1]) }
+    if (forget !== null) {
+      found.push({ kind: 'forget', index: Number(forget[1]) })
+      continue
+    }
     const revise = /^REVISE\s+#?(\d+)\s*\|\s*(.+)$/iu.exec(line)
-    if (revise !== null) return { kind: 'revise', index: Number(revise[1]), text: revise[2].trim() }
+    if (revise !== null) {
+      found.push({ kind: 'revise', index: Number(revise[1]), text: revise[2].trim() })
+      continue
+    }
     const remindAt = /^REMIND_AT\s+#?(\d+)\s*\|\s*(.+)$/iu.exec(line)
-    if (remindAt !== null) return { kind: 'remind_at', index: Number(remindAt[1]), when: remindAt[2].trim() }
+    if (remindAt !== null) {
+      found.push({ kind: 'remind_at', index: Number(remindAt[1]), when: remindAt[2].trim() })
+      continue
+    }
     const remindWhen = /^REMIND_WHEN\s+#?(\d+)\s*\|\s*(.+)$/iu.exec(line)
-    if (remindWhen !== null) return { kind: 'remind_when', index: Number(remindWhen[1]), cue: remindWhen[2].trim() }
+    if (remindWhen !== null) {
+      found.push({ kind: 'remind_when', index: Number(remindWhen[1]), cue: remindWhen[2].trim() })
+      continue
+    }
     const remind = /^REMIND\s+#?(\d+)$/iu.exec(line)
-    if (remind !== null) return { kind: 'remind', index: Number(remind[1]) }
+    if (remind !== null) {
+      found.push({ kind: 'remind', index: Number(remind[1]) })
+      continue
+    }
     const link = /^(LINK|UNLINK)\s+#?(\d+)\s+#?(\d+)$/iu.exec(line)
     if (link !== null) {
-      return {
+      found.push({
         kind: link[1].toUpperCase() === 'LINK' ? 'link' : 'unlink',
         index: Number(link[2]),
         index2: Number(link[3]),
-      }
+      })
+      continue
     }
     const linkName = /^(LINK_NAME|UNLINK_NAME)\s+(.+?)\s*\|\s*(.+)$/iu.exec(line)
     if (linkName !== null) {
-      return {
+      found.push({
         kind: linkName[1].toUpperCase() === 'LINK_NAME' ? 'link_name' : 'unlink_name',
         name: linkName[2].trim(),
         name2: linkName[3].trim(),
-      }
+      })
     }
-    if (/^NONE$/iu.test(line)) return { kind: 'none' }
   }
-  return { kind: 'none' }
+  return found
 }
 
 function startOfDay(date: Date): number {
@@ -257,6 +278,27 @@ export function admitChangeReflection(input: ChangeReflectionInput): ChangeAdmis
     .map(field => `${field.name}：${reflection[field.key]}`)
     .join('；')
   return { ok: true, reflection, reason }
+}
+
+/**
+ * 从主 AI 的思考里取出三项反思。只认它自己写下的句子，不补写。
+ * @param text - 本轮思考或用户可见的申请原文。
+ */
+export function extractChangeReflection(text: string): ChangeReflectionInput {
+  const source = text.replace(/\r/gu, '')
+  const pick = (labels: string[]): string => {
+    for (const label of labels) {
+      const pattern = new RegExp(`${label}\\s*[:：]\\s*(.+?)(?=(?:为什么现在改|不改会怎样|会导致什么|WHY|IFNOT|CONSEQ)\\s*[:：]|$)`, 'u')
+      const match = pattern.exec(source)
+      if (match !== null) return match[1].replace(/[。．.]+$/u, '').trim()
+    }
+    return ''
+  }
+  return {
+    why: pick(['为什么现在改', 'WHY']),
+    ifnot: pick(['不改会怎样', 'IFNOT']),
+    conseq: pick(['会导致什么', 'CONSEQ']),
+  }
 }
 
 /**

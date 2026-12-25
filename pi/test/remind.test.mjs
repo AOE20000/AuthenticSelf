@@ -155,13 +155,13 @@ const NOW = new Date(2026, 11, 25, 10, 0, 0, 0).getTime()
     const body = JSON.parse(String(init?.body ?? '{}'))
     const sys = body.messages?.[0]?.content ?? ''
     let reply = '（无输出）'
-    if (sys.includes('对记忆的请求')) {
+    if (sys.includes('是否立计划由你判断') || sys.includes('该想起什么')) {
       const user = String(body.messages?.[1]?.content ?? '')
-      if (user.includes('明天')) reply = 'REMIND_AT #1 | 明天'
-      else if (user.includes('再谈到')) reply = 'REMIND_WHEN #1 | Redis'
-      else reply = 'REMIND #1'
-    } else if (sys.includes('该想起什么')) {
-      reply = ''
+      const thought = user.split('【上一次的回答')[0] ?? user
+      if (thought.includes('我想明天')) reply = 'REMIND_AT #1 | 明天'
+      else if (thought.includes('我想再谈到')) reply = 'REMIND_WHEN #1 | Redis'
+      else if (thought.includes('我现在想起')) reply = 'REMIND #1'
+      else reply = ''
     }
     return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), {
       status: 200,
@@ -182,24 +182,50 @@ const NOW = new Date(2026, 11, 25, 10, 0, 0, 0).getTime()
       await h.emit('session_start', {}, ctx)
       await h.emit('agent_start', {}, ctx)
 
-      const memory = h.tools.get('memory')
-      check('5a 注册了 memory 工具', memory !== undefined)
-      check('5b 工具说明提到可以约好以后再想起',
-        String(memory.description).includes('以后某个时间') && String(memory.description).includes('遇到某件事'))
+      const memory = h.tools.get('AS-Memory')
+      check('5a 注册了 AS-Memory 触发器', memory !== undefined)
+      check('5b 触发器不再要求说明忘掉或修正',
+        String(memory.description).includes('刚才想到') && !String(memory.description).includes('忘记、修正'))
 
-      const scheduled = await memory.execute('t1', { say: '明天再想起缓存选型那件事', target: '缓存' })
-      const scheduledText = scheduled.content?.[0]?.text ?? ''
+      await memory.execute('t1', {})
+      await h.emit('message_end', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '我想明天再想起缓存选型那件事，这段思考足够二十个字' }] },
+      }, ctx)
+      const settleAt = await h.emit('agent_before_settle', {
+        outcome: 'done',
+        context: { contextMessages: [{ role: 'user', content: '明天再想起缓存选型那件事' }] },
+      }, ctx)
       check('5c 到时预约当场不调出，只记下',
-        scheduledText.includes('记下了') && scheduledText.includes('明天') && !scheduledText.includes('调出来了'),
-        scheduledText)
+        settleAt?.entries?.some(e => e.customType === 'as/intent' && e.data?.kind === 'remind_at'),
+        JSON.stringify(settleAt?.entries?.map(e => e.customType)))
 
-      const cueScheduled = await memory.execute('t2', { say: '再谈到 Redis 时想起缓存选型', target: '缓存' })
-      const cueText = cueScheduled.content?.[0]?.text ?? ''
+      await h.emit('agent_start', {}, ctx)
+      await memory.execute('t2', {})
+      await h.emit('message_end', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '我想再谈到 Redis 时想起缓存选型，这段思考足够二十个字' }] },
+      }, ctx)
+      const settleWhen = await h.emit('agent_before_settle', {
+        outcome: 'done',
+        context: { contextMessages: [{ role: 'user', content: '再谈到 Redis 时想起缓存选型' }] },
+      }, ctx)
       check('5d 线索预约当场不调出，只记下',
-        cueText.includes('记下了') && cueText.includes('Redis'), cueText)
+        settleWhen?.entries?.some(e => e.customType === 'as/intent' && e.data?.kind === 'remind_when'),
+        JSON.stringify(settleWhen?.entries?.map(e => e.customType)))
 
-      const immediate = await memory.execute('t3', { say: '现在想起缓存选型', target: '缓存' })
-      check('5e 当场想起仍然可用', String(immediate.content?.[0]?.text ?? '').includes('调出来了'))
+      await h.emit('agent_start', {}, ctx)
+      await memory.execute('t3', {})
+      await h.emit('message_end', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '我现在想起缓存选型，这段思考足够二十个字' }] },
+      }, ctx)
+      const settleNow = await h.emit('agent_before_settle', {
+        outcome: 'done',
+        context: { contextMessages: [{ role: 'user', content: '现在想起缓存选型' }] },
+      }, ctx)
+      const nowInject = settleNow?.entries?.find(e => e.customType === 'as/memory')
+      check('5e 当场想起仍然可用',
+        settleNow?.entries?.some(e => e.customType === 'as/intent' && e.data?.kind === 'remind')
+        || (typeof nowInject?.content === 'string' && nowInject.content.includes('缓存选型用 Redis')),
+        JSON.stringify(settleNow?.entries?.map(e => e.customType)))
 
       const verifyPending = new Store(db, { strict: false })
       let pending = []
@@ -219,6 +245,8 @@ const NOW = new Date(2026, 11, 25, 10, 0, 0, 0).getTime()
         prep.close()
       }
 
+      await h.emit('message_end', { message: { role: 'user', content: '今天先把部署做完' } }, ctx)
+      await h.emit('agent_start', {}, ctx)
       await h.emit('message_end', {
         message: { role: 'assistant', content: [{ type: 'text', text: '我先把眼前这件事情想清楚，这段思考足够二十个字' }] },
       }, ctx)
@@ -268,7 +296,7 @@ const NOW = new Date(2026, 11, 25, 10, 0, 0, 0).getTime()
           `pending=${verify.listReminds('pending').length} done=${verify.listReminds('done').length}`)
         check('5l 审计链仍完整', verify.verifyAudit().ok === true)
         check('5m 主 AI 回执里没有内部编号',
-          !scheduledText.includes(entryId) && !cueText.includes(entryId))
+          !String(settleAt?.entries?.find(e => e.customType === 'as/memory')?.content ?? '').includes(entryId))
       } finally {
         verify.close()
       }

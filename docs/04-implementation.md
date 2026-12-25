@@ -20,7 +20,7 @@
 |---|---|
 | `session_start` | 打开记忆库，做旧库迁移，校验审计链，必要时提醒 profile 名可能拼错，并按需启动只读查看页 |
 | `context` | 唯一改「模型看见什么」的地方。计算占用、放入计划和锚点、套用剔除清单、压缩或折叠旧轮。会话存档不动 |
-| `agent_before_settle` | 记忆旁路阻塞相：召回、裁决、注入，并在需要时请求续步 |
+| `agent_before_settle` | 记忆旁路阻塞相：召回、裁决、注入，判断是否立计划，并在需要时请求续步 |
 | `agent_start` / `agent_end` | 进入阻塞相；用户轮结束时切到非阻塞相，做沉淀和预取 |
 | `message_end` | 记下下一轮召回要用的线索；用户发来新消息时重置本轮计数 |
 | `turn_end` | 仅当 `AS_COMPACT=1` 时调用宿主压缩。默认关闭 |
@@ -36,16 +36,16 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 |---|---|
 | [`store.ts`](../pi/src/store.ts) | SQLite 读写：记忆、世界树、索引、锚点、归档、审计、剔除、计划、信任、写权限 |
 | [`index.ts`](../pi/src/index.ts) | 钩子接线、相位切换、组装命令和工具 |
-| [`commands.ts`](../pi/src/commands.ts) | 人侧 `/as-*` 命令 |
-| [`tools.ts`](../pi/src/tools.ts) | 主 AI 可见的 `memory` / `change` / `archive` |
-| [`memory.ts`](../pi/src/memory.ts) | 阻塞相提示词与结果解析 |
+| [`commands.ts`](../pi/src/commands.ts) | 人侧 `/as` 命令 |
+| [`tools.ts`](../pi/src/tools.ts) | 主 AI 可见的 `AS-Memory` / `AS-Archive` |
+| [`memory.ts`](../pi/src/memory.ts) | 阻塞相提示词与结果解析。召回、交涉、立计划、长记忆裁决都由这一相一次完成 |
 | [`wrapup.ts`](../pi/src/wrapup.ts) | 非阻塞相：沉淀与预取 |
 | [`maintain.ts`](../pi/src/maintain.ts) | 维护旁路 |
 | [`phase.ts`](../pi/src/phase.ts) | 两相状态机 |
 | [`inject.ts`](../pi/src/inject.ts) | 注入文本渲染、上下文去重、注入前脱敏 |
 | [`turns.ts`](../pi/src/turns.ts) | 按轮切分、保护标记、折叠、按轮压缩 |
 | [`compress.ts`](../pi/src/compress.ts) | 三档占用策略与摘要调用 |
-| [`digest.ts`](../pi/src/digest.ts) / [`digest-view.ts`](../pi/src/digest-view.ts) | 写入时的转存判断，以及纪要视图 |
+| [`digest.ts`](../pi/src/digest.ts) / [`digest-view.ts`](../pi/src/digest-view.ts) | 写入时的转存判断；长记忆裁决已并进阻塞相。纪要视图仍在这里 |
 | [`recover.ts`](../pi/src/recover.ts) | 「已移出、可找回」的统一提示和指针 |
 | [`archive.ts`](../pi/src/archive.ts) | 时间下钻、备注检索、取回原文 |
 | [`redact.ts`](../pi/src/redact.ts) | 发送视图遮蔽与密钥脱敏 |
@@ -54,7 +54,7 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 | [`intent.ts`](../pi/src/intent.ts) | 交涉解析；预约想起的时间与线索；大改申请的三项反思受理，以及口语标准化 |
 | [`approve.ts`](../pi/src/approve.ts) | 审批者输入与裁定。只看主 AI 自己写下的反思，不看对话原文 |
 | [`anchors.ts`](../pi/src/anchors.ts) | L0 常量与 L1/L2 渲染 |
-| [`plan.ts`](../pi/src/plan.ts) | 复杂请求预筛与计划解析。识别不只靠步骤词；没有计划时先要求立计划 |
+| [`plan.ts`](../pi/src/plan.ts) | 计划解析与落库。是否立计划由记忆旁路（阻塞）判断，代码不再预筛 |
 | [`profile.ts`](../pi/src/profile.ts) | profile 路径与只读列举 |
 | [`pending.ts`](../pi/src/pending.ts) | 待审写入的统计与展示 |
 | [`view.ts`](../pi/src/view.ts) | 只读的上下文组成查看页 |
@@ -66,33 +66,37 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 
 | 工具 | 类型 | 作用 |
 |---|---|---|
-| `memory({ say, target? })` | 写 | 忘记、修正、当场想起、预约到时或遇到某事再想起、关联、按名字关联、解除。`AS_TOOL=0` 时不注册 |
-| `change({ say, why, ifnot, conseq })` | 写 | 声明要改身份或长期原则。主 AI 自己写清为什么现在改、不改会怎样、会导致什么。缺一项不受理。旁路只标准化，不代写理由。批准并冷却后才生效 |
-| `archive({ q?, key?, note? })` | 读 | `note` 按备注查找；`q` 查摘要；`key` 按时间下钻取原文 |
+| `AS-Memory()` | 触发 | 刚才想到的事情若还没被处理，可以再提一次。忘掉、修正、想起、关联由旁路根据思考处理。`AS_TOOL=0` 时不注册 |
+| （思考里提出） | 写 | 声明要改身份或长期原则。主 AI 自己写清为什么现在改、不改会怎样、会导致什么。缺一项不受理。记忆旁路（阻塞）只标准化，不代写理由。批准并冷却后才生效 |
+| `AS-Archive({ q?, key?, note? })` | 读 | `note` 按备注查找；`q` 查摘要；`key` 按时间下钻取原文 |
 
 ---
 
 ## 5. 人侧命令
 
-| 分类 | 命令 | 作用 |
+人侧只注册 `/as`。不带参数列出全部命令。英文旧名仍可作为子命令使用，例如 `/as memory`。
+
+| 名称 | 命令 | 作用 |
 |---|---|---|
-| 查看 | `/as-view` | 看上次压缩后，主 AI 实际看到了什么 |
-|  | `/as-memory` | 看记忆库前 20 条 |
-|  | `/as-audit` | 看最近审计，并校验整条链 |
-|  | `/as-scrub-scan` | 只读检查库里是否还留有明文凭据 |
-|  | `/as-profile [名]` | 列出已有 profile，或核对某个名字对应的库 |
-| 世界树与索引 | `/as-tree [create <名>]` | 查看各棵树和挂载情况，或新建子树 |
-|  | `/as-mount ...` | 挂载或卸载子树 |
-|  | `/as-alias ...` | 给位置起别名，或查看、去掉别名 |
-|  | `/as-facet ...` | 管理线索 / 实体 / 时间索引，或审核维护旁路提交的实体提案 |
-| 归档 | `/as-archive [参数]` | 按时间下钻；非日期参数则按备注检索 |
-|  | `/as-note [文本]` | 给当前会话写备注，或不带参数列出备注 |
-| 大改 | `/as-pending` | 列出待审的身份变更 |
-|  | `/as-approve <id>` / `/as-reject <id>` / `/as-revoke <id>` | 批准、驳回或撤销 |
-| 信任 | `/as-untrust` / `/as-trust` | 切换当前会话是否受信任 |
-|  | `/as-writes [来源]` | 列出待审写入 |
-|  | `/as-adopt <id>` / `/as-dismiss <id>` | 采纳或丢弃一条 |
-|  | `/as-adopt-all [来源]` / `/as-dismiss-all [来源]` | 按来源批量处理 |
+| 上下文视图 | `/as 视图` | 查看上次压缩后主 AI 实际接收的上下文 |
+| 旁路探测 | `/as 旁路 [文字]` | 测试记忆旁路（阻塞）可用性。只回报原文，不执行裁决 |
+| 记忆列表 | `/as 记忆` | 列出记忆库前 20 条 |
+| 审计链 | `/as 审计` | 查看最近审计，并校验整条链 |
+| 凭据体检 | `/as 体检` | 只读检查库里是否还留有明文凭据 |
+| 记忆套件 | `/as 套件 [名]` | 列出已有 profile，或核对某个名字对应的库 |
+| 世界树 | `/as 世界树 [新建 <名>]` | 查看各棵树和挂载情况，或新建子树 |
+| 树挂载 | `/as 挂载 ...` | 挂载或卸载子树 |
+| 位置别名 | `/as 别名 ...` | 添加、列出或删除位置别名 |
+| 索引标签 | `/as 索引 ...` | 管理线索 / 实体 / 时间索引，或审核维护旁路提交的实体提案 |
+| 归档检索 | `/as 归档 [参数]` | 按时间下钻；非日期参数则按备注检索 |
+| 会话备注 | `/as 备注 [文本]` | 给当前会话写备注，或不带参数列出备注 |
+| 身份变更 | `/as 变更` | 列出待审的身份变更 |
+|  | `/as 变更 批准 <id>` / `拒绝 <id>` / `撤销 <id>` | 批准、驳回或撤销 |
+| 取消信任 | `/as 不信任` | 将当前会话设为不受信任 |
+| 恢复信任 | `/as 信任` | 将当前会话恢复为受信任 |
+| 待审写入 | `/as 写入 [来源]` | 列出待审写入 |
+|  | `/as 写入 采纳 <id>` / `丢弃 <id>` | 采纳或丢弃一条 |
+|  | `/as 写入 全部采纳 [来源]` / `全部丢弃 [来源]` | 按来源批量处理 |
 
 ---
 
@@ -104,7 +108,7 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 | `AS_DB` | `$PI_HOME/agent/authentic-self/memory.db` | 记忆库路径，设置后覆盖 profile 路径 |
 | `AS_PROFILE` | 空 | 使用 `profiles/<名>/memory.db` |
 | `AS_SEED` | 空 | 仅测试：库为空时写入种子数据 |
-| `AS_TOOL` | 开 | `0` 时不注册 `memory` |
+| `AS_TOOL` | 开 | `0` 时不注册 `AS-Memory` |
 | `AS_BYPASS_API_KEY` | 沿用 `DEEPSEEK_API_KEY` | 旁路模型密钥 |
 | `AS_BYPASS_BASE_URL` | `https://api.deepseek.com` | 旁路接口地址 |
 | `AS_BYPASS_MODEL` | `deepseek-chat` | 旁路模型名 |

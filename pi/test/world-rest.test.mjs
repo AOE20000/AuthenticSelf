@@ -42,7 +42,8 @@ function mkTag(store, path) {
 {
   const parsed = intent.parseIntent('LINK_NAME 接口 | 缓存')
   check('2a 能解析按名字联系', parsed.kind === 'link_name' && parsed.name === '接口' && parsed.name2 === '缓存')
-  check('2b 提示词写了按名字联系', intent.INTENT_RULES.includes('LINK_NAME'))
+  const { MEMORY_RULES } = await import('../src/memory.ts')
+  check('2b 提示词写了按名字联系', MEMORY_RULES.includes('LINK_NAME'))
 
   const s = new Store(':memory:', { strict: false })
   mkTag(s, '记忆/工作')

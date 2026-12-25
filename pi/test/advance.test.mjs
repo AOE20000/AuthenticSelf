@@ -1,7 +1,6 @@
 // 本轮推进项：计划、召回线索、归档备注与索引、回执、显著性、维护取样、黑盒措辞、上级前提
 // 跑法：cd pi && node --experimental-strip-types --no-warnings test/advance.test.mjs
 
-const plan = await import('../src/plan.ts')
 const { Store } = await import('../src/store.ts')
 const { renderAnchors } = await import('../src/anchors.ts')
 const { render } = await import('../src/inject.ts')
@@ -13,14 +12,13 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail === '' ? '' : `  — ${detail}`}`)
 }
 
-// ── 1. 复杂请求识别不再只靠步骤词 ────────────────────────────────────────
+// ── 1. 是否立计划改由记忆旁路（阻塞）判断 ────────────────────────────────
 {
-  check('1a 短闲聊不复杂', plan.looksComplex('你好') === false)
-  check('1b 两个问句算复杂', plan.looksComplex('这个接口为什么会超时？缓存要不要一起改？') === true)
-  check('1c 长请求即使没有步骤词也算复杂',
-    plan.looksComplex('请把当前服务的部署方式、回滚办法、监控缺口和值班安排一次性讲清楚，并说明现在最该先处理哪一件，同时给出今晚能不能上线的判断。') === true)
-  check('1d 旧的步骤词路径仍算复杂',
-    plan.looksComplex('请帮我评估整体迁移方案，先明确分几步重构，接着给出详细流程和验证计划') === true)
+  const { MEMORY_RULES } = await import('../src/memory.ts')
+  check('1a 阻塞相提示词要求自己判断是否立计划', MEMORY_RULES.includes('是否立计划由你判断'))
+  check('1b 简单请求不要立计划', MEMORY_RULES.includes('简单请求不要立计划'))
+  check('1c 没有候选时也要判断', MEMORY_RULES.includes('没有候选记忆时也要判断'))
+  check('1d 交涉并进阻塞旁路', MEMORY_RULES.includes('FORGET <编号>') && MEMORY_RULES.includes('不必调用工具'))
 }
 
 // ── 2. 显著性：判用只记次数，未用也记账 ──────────────────────────────────

@@ -1,8 +1,8 @@
 /**
- * 模型可见工具注册（`memory`、`change`、`archive`）与交涉解析。
+ * 模型可见工具注册（`AS-Memory`、`AS-Archive`）。
  *
  * 严格遵循 `02-isolation.md`：
- * - 对主 AI 只暴露 `memory` 与 `change` 两个写原语，`archive` 为只读检索；
+ * - 对主 AI 只暴露一个记忆触发器和只读的旧对话查看；
  * - 写入全部通过受控能力作用域（绝不直调 `store` 写方法，守住 B5）。
  */
 
@@ -38,6 +38,7 @@ export interface ToolsDeps {
     archiveQueriesTurn: number
     pendingAudit: unknown[]
     reanchor: boolean
+    forceBypass: boolean
   }
 }
 
@@ -280,49 +281,22 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
   }
 
   if (process.env.AS_TOOL !== '0') pi.registerTool({
-    name: 'memory',
-    label: 'memory',
+    name: 'AS-Memory',
+    label: 'AS-Memory',
     description:
-      '对长期记忆提出请求：忘记、修正、现在想起，或约好以后某个时间、遇到某件事再想起。'
-      + '用自然语言说你要什么，系统负责解析与执行。'
-      + '不负责新增：需要长期留下的内容由对话本身沉淀，不用调用本工具。'
-      + '涉及身份或长期原则的修改请勿使用本工具。',
-    promptSnippet: 'memory — 请求忘记/修正/想起某条长期记忆，也可以预约以后再想起',
-    parameters: Type.Object({
-      say: Type.String({ description: '自然语言描述你要对记忆做什么' }),
-      target: Type.Optional(Type.String({ description: '可选：指向哪条记忆（原话片段或主题）' })),
-    }),
-    async execute(_toolCallId: string, params: { say: string; target?: string }) {
-      const text = await handleMemoryIntent(params.say, params.target)
-      return { content: [{ type: 'text' as const, text }], details: {} }
+      '如果刚才想到的事情还没被处理，可以再提一次。不用说明要做什么。平常直接想就可以。',
+    promptSnippet: 'AS-Memory — 刚才想到的事情若还没被处理，可以再提一次',
+    parameters: Type.Object({}),
+    async execute() {
+      state.forceBypass = true
+      return { content: [{ type: 'text' as const, text: '好。' }], details: {} }
     },
   })
 
-  pi.registerTool({
-    name: 'change',
-    label: 'change',
-    description:
-      '申请修改自己的长期设定。先自己想清楚：为什么现在改、不改会怎样、会导致什么。'
-      + '三项都要自己写清，缺一项就不受理。一次只能改一条。这只是申请，通过审核并且到期后才会生效。',
-    parameters: Type.Object({
-      say: Type.String({ description: '想改成什么（自然语言）' }),
-      why: Type.String({ description: '为什么现在改。必须自己写清，不能空着' }),
-      ifnot: Type.String({ description: '不改会怎样。必须自己写清，不能空着' }),
-      conseq: Type.String({ description: '会导致什么。必须自己写清，不能空着' }),
-    }),
-    async execute(_toolCallId: string, params: { say: string; why?: string; ifnot?: string; conseq?: string }) {
-      const text = await handleChangeIntent(params.say, {
-        why: params.why,
-        ifnot: params.ifnot,
-        conseq: params.conseq,
-      })
-      return { content: [{ type: 'text' as const, text }], details: {} }
-    },
-  })
 
   pi.registerTool({
-    name: 'archive',
-    label: 'archive',
+    name: 'AS-Archive',
+    label: 'AS-Archive',
     description:
       '查看以前的对话。可以按备注找，可以按内容看摘要，也可以按时间一层层往下找：'
       + '先看哪几年有，再看月、周、天、时刻。某一层结果很少时，会直接给出片段。',

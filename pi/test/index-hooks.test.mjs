@@ -63,6 +63,12 @@ function createHarness() {
   return { pi, handlers, commands, tools, notifications, emit }
 }
 
+async function runAs(h, args, ctx) {
+  const command = h.commands.get('as')
+  if (command === undefined) throw new Error('未注册 /as')
+  await command.handler(args, ctx)
+}
+
 function makeCtx(sessionFile, usage, notifications = []) {
   return {
     getContextUsage: () => usage,
@@ -273,7 +279,7 @@ try {
     }
   }
 
-  // ── 3. 启动 profile 拼写警告 + /as-profile /as-tree /as-mount /as-facet 命令 ──
+  // ── 3. 启动 profile 拼写警告 + /as 套件 /as 世界树 /as 挂载 /as 索引 命令 ──
   {
     const piHome = mkdtempSync(join(tmpdir(), 'as-hooks-prof-'))
     tempDirs.push(piHome)
@@ -299,46 +305,60 @@ try {
       const ctx = makeCtx(sessionFile, { tokens: 500, contextWindow: 100000, percent: 0.005 }, h.notifications)
 
       await h.emit('session_start', {}, ctx)
-      check('3a 误拼新建 profile 时启动发出含已有 profile 与 /as-profile 的 warn',
-        h.notifications.some(n => n.level === 'warn' && n.msg.includes('work') && n.msg.includes('/as-profile')),
+      check('3a 误拼新建 profile 时启动发出含已有 profile 与 /as 套件 的 warn',
+        h.notifications.some(n => n.level === 'warn' && n.msg.includes('work') && n.msg.includes('/as 套件')),
         JSON.stringify(h.notifications))
 
+      check('3a2 人侧只注册 /as',
+        [...h.commands.keys()].join(',') === 'as',
+        [...h.commands.keys()].join(','))
+
       h.notifications.length = 0
-      await h.commands.get('as-profile').handler('', ctx)
-      check('3b /as-profile 只读列出已有 work 与归一化当前 profile',
+      await runAs(h, '', ctx)
+      check('3a3 /as 不带参数列出中文命令名与直接说明',
+        h.notifications.some(n =>
+          n.msg.includes('上下文视图：/as 视图 — ')
+          && n.msg.includes('批准变更：/as 变更 批准 <id> — ')
+          && n.msg.includes('待审写入：/as 写入 [来源] — ')
+          && !n.msg.includes('上下文视图    /as 视图')),
+        h.notifications.map(n => n.msg).join('\n'))
+
+      h.notifications.length = 0
+      await runAs(h, '套件', ctx)
+      check('3b /as 套件 只读列出已有 work 与归一化当前 profile',
         h.notifications.some(n => n.msg.includes('当前 profile：wrok') && n.msg.includes('work｜1 条')),
         h.notifications.map(n => n.msg).join('\n'))
 
       h.notifications.length = 0
-      await h.commands.get('as-profile').handler('nope', ctx)
-      check('3c /as-profile <不存在名> 警告且不静默建库',
+      await runAs(h, '套件 nope', ctx)
+      check('3c /as 套件 <不存在名> 警告且不静默建库',
         h.notifications.some(n => n.level === 'warn' && n.msg.includes('不静默建库')))
 
       h.notifications.length = 0
-      await h.commands.get('as-profile').handler('work', ctx)
-      check('3d /as-profile <已有名> 提示新开会话命令且不做热切',
+      await runAs(h, '套件 work', ctx)
+      check('3d /as 套件 <已有名> 提示新开会话命令且不做热切',
         h.notifications.some(n => n.msg.includes('AS_PROFILE=work') && n.msg.includes('不在运行中热切')))
 
-      // /as-tree + /as-mount 命令
-      await h.commands.get('as-tree').handler('create 示例', ctx)
-      await h.commands.get('as-mount').handler('attach 记忆 示例 readonly', ctx)
+      // /as 世界树 + /as 挂载 命令
+      await runAs(h, '世界树 新建 示例', ctx)
+      await runAs(h, '挂载 接入 记忆 示例 只读', ctx)
       h.notifications.length = 0
-      await h.commands.get('as-tree').handler('', ctx)
-      await h.commands.get('as-mount').handler('', ctx)
+      await runAs(h, '世界树', ctx)
+      await runAs(h, '挂载', ctx)
       const treeText = h.notifications.map(n => n.msg).join('\n')
-      check('3e /as-tree 与 /as-mount 完成建树、只读挂载与列表回显',
+      check('3e /as 世界树 与 /as 挂载 完成建树、只读挂载与列表回显',
         treeText.includes('示例') && treeText.includes('可达') && treeText.includes('[只读]'),
         treeText)
 
-      // 取回种子条目 id 并测试 /as-facet add / list
+      // 取回种子条目 id 并测试 /as 索引 添加 / 列出
       h.notifications.length = 0
-      await h.commands.get('as-memory').handler('', ctx)
+      await runAs(h, '记忆', ctx)
       const memMatch = /m-[a-z0-9-]+/iu.exec(h.notifications.map(n => n.msg).join('\n'))
       const entryId = memMatch?.[0] ?? ''
-      await h.commands.get('as-facet').handler(`add ${entryId} entity DeepSeek`, ctx)
+      await runAs(h, `索引 添加 ${entryId} 实体 DeepSeek`, ctx)
       h.notifications.length = 0
-      await h.commands.get('as-facet').handler('', ctx)
-      check('3f /as-facet add/list 写入并展示 entity 索引（lowercase 归一化）',
+      await runAs(h, '索引', ctx)
+      check('3f /as 索引 添加/列出 写入并展示 entity 索引（lowercase 归一化）',
         entryId !== '' && h.notifications.some(n => n.msg.includes('deepseek') && n.msg.includes('[entity/active]')),
         h.notifications.map(n => n.msg).join('\n'))
 
@@ -346,7 +366,7 @@ try {
     })
   }
 
-  // ── 4. 并发预筛（PLAN_RULES + 注入旁路并行）与维护 ENTITY 提案审核闭环 ────
+  // ── 4. 立计划改由记忆旁路（阻塞）判断，与维护 ENTITY 提案审核闭环 ────
   {
     const { db, sessionFile } = newDb('concurrent.db')
     const seed = new Store(db, { strict: false })
@@ -376,10 +396,10 @@ try {
         let reply = '（无输出）'
         if (sys.includes('ENTITY <编号>')) {
           reply = 'ENTITY 1 | SQLite'
-        } else if (sys.includes('先立计划再执行')) {
-          reply = 'PLAN 完成多步迁移 || 盘点现状；修改接口；运行测试'
+        } else if (sys.includes('是否立计划由你判断')) {
+          reply = 'REWRITE #1 | 架构使用 SQLite 持久化（来源: user）\nPLAN 完成多步迁移 || 盘点现状；修改接口；运行测试'
         } else if (sys.includes('DROP') || sys.includes('REWRITE')) {
-          reply = 'REWRITE #1: 架构使用 SQLite 持久化（来源: user）'
+          reply = 'REWRITE #1 | 架构使用 SQLite 持久化（来源: user）'
         }
         return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), {
           status: 200,
@@ -402,6 +422,12 @@ try {
         const ctx = makeCtx(sessionFile, { tokens: 1000, contextWindow: 100000, percent: 0.01 }, h.notifications)
         await h.emit('session_start', {}, ctx)
 
+        h.notifications.length = 0
+        await runAs(h, '旁路', ctx)
+        check('4a0 /as 旁路 能直接问到记忆旁路（阻塞），且只回报不执行',
+          h.notifications.some(n => n.msg.includes('记忆旁路（阻塞）可用') && n.msg.includes('只问不执行')),
+          h.notifications.map(n => n.msg).join('\n'))
+
         const contextMessages = [
           { role: 'user', content: '之前定的持久化架构是什么' },
           { role: 'assistant', content: '我来看看既有记录。' },
@@ -417,25 +443,25 @@ try {
           outcome: 'done',
           context: { contextMessages },
         }, ctx)
-        check('4a PLAN_RULES 与 runMemoryBypass 在 settle 内并发发出（maxInFlight >= 2）',
-          maxInFlight >= 2, `maxInFlight=${maxInFlight}`)
-        check('4b 并发立计划与记忆注入同轮双双生效',
+        check('4a 立计划不再另开独立预筛调用',
+          maxInFlight >= 1, `maxInFlight=${maxInFlight}`)
+        check('4b 阻塞相判定后同轮立计划并完成记忆注入',
           settle?.continue === true
           && settle?.entries?.some(e => e.customType === 'as/plan' && e.data?.action === 'created')
           && settle?.entries?.some(e => e.customType === 'as/memory'),
           JSON.stringify(settle?.entries?.map(e => e.customType)))
 
-        // 维护提案应已落为 proposed，通过 /as-facet proposed 与 approve 闭环升格
+        // 维护提案应已落为 proposed，通过 /as 索引 待审 与 批准 闭环升格
         h.notifications.length = 0
-        await h.commands.get('as-facet').handler('proposed', ctx)
+        await runAs(h, '索引 待审', ctx)
         const propText = h.notifications.map(n => n.msg).join('\n')
         const fMatch = /f-[a-z0-9-]+/iu.exec(propText)
         check('4c runMaintenance 生成 ENTITY 提案（state=proposed）',
           fMatch !== null && propText.includes('sqlite'), propText)
 
         h.notifications.length = 0
-        await h.commands.get('as-facet').handler(`approve ${fMatch?.[0] ?? ''}`, ctx)
-        check('4d /as-facet approve 升格提案',
+        await runAs(h, `索引 批准 ${fMatch?.[0] ?? ''}`, ctx)
+        check('4d /as 索引 批准 升格提案',
           h.notifications.some(n => n.msg.includes('已升格')))
 
         await h.emit('session_shutdown', {}, ctx)
@@ -446,6 +472,70 @@ try {
           check('4e 提案实体在库中已为 active',
             facets.some(f => f.kind === 'entity' && f.value === 'sqlite' && f.state === 'active'),
             JSON.stringify(facets))
+        } finally {
+          verify.close()
+        }
+      })
+    } finally {
+      globalThis.fetch = savedFetch
+    }
+  }
+
+  // ── 5. 代码不再按阈值立计划：旁路不给 PLAN，就不写计划 ────
+  {
+    const { db, sessionFile } = newDb('no-plan.db')
+    const savedFetch = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      const sys = body.messages?.[0]?.content ?? ''
+      let reply = '（无输出）'
+      if (sys.includes('是否立计划由你判断')) reply = '（无输出）'
+      return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    try {
+      await withEnv({
+        AS_ENABLED: '1',
+        AS_DB: db,
+        AS_BYPASS_API_KEY: 'sk-mock-key-for-no-plan-test',
+      }, async () => {
+        const h = createHarness()
+        authenticSelf(h.pi)
+        const ctx = makeCtx(sessionFile, { tokens: 1000, contextWindow: 100000, percent: 0.01 }, h.notifications)
+        await h.emit('session_start', {}, ctx)
+
+        const userText = '请帮我评估整体迁移方案，先明确分几步重构，接着给出详细流程和验证计划'
+        await h.emit('message_end', { message: { role: 'user', content: userText } }, ctx)
+        await h.emit('agent_start', {}, ctx)
+        await h.emit('message_end', {
+          message: { role: 'assistant', content: [{ type: 'text', text: '我先看一下现状再决定怎么推进' }] },
+        }, ctx)
+        const settle = await h.emit('agent_before_settle', {
+          outcome: 'done',
+          context: { contextMessages: [{ role: 'user', content: userText }] },
+        }, ctx)
+        check('5a 旁路不给 PLAN 时不立计划',
+          settle?.entries?.some(e => e.customType === 'as/plan' && e.data?.action === 'created') !== true,
+          JSON.stringify(settle?.entries?.map(e => e.customType)))
+        check('5b 也不再向主 AI 发出先写计划的打断',
+          settle?.continue !== true
+          || settle?.entries?.some(e => e.customType === 'as/plan' && e.data?.action === 'need_plan') !== true)
+
+        await withEnv({ AS_BYPASS_API_KEY: '', DEEPSEEK_API_KEY: '' }, async () => {
+          h.notifications.length = 0
+          await runAs(h, '旁路 现在能用吗', ctx)
+          check('5d 没有旁路密钥时 /as 旁路 明确说不可用',
+            h.notifications.some(n => n.msg.includes('不可用') && n.msg.includes('密钥')),
+            h.notifications.map(n => n.msg).join('\n'))
+        })
+
+        await h.emit('session_shutdown', {}, ctx)
+        const verify = new Store(db, { strict: false })
+        try {
+          check('5c 库里没有被代码预筛写下的计划', verify.getPlan(sessionFile) === undefined)
         } finally {
           verify.close()
         }

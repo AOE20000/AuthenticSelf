@@ -30,7 +30,6 @@ import {
   injectionCap,
   injectionPolicy,
   renderTranscript,
-  choosePrompt,
   shouldFreezeInjection,
   summarize,
   usageRatio,
@@ -43,12 +42,13 @@ import { l0Digest, renderAnchors } from './anchors'
 import { DIGEST_RULES, DOC_RULES, parseDigest, parseDocVerdict } from './digest'
 import { WRAPUP_RULES, parseWrapup } from './wrapup'
 import { PhaseGate } from './phase'
-import { looksComplex, parsePlan, PLAN_FIRST_PROMPT, PLAN_RULES } from './plan'
 import { applyRedactions, scrubSecrets } from './redact'
 import { resolve } from 'node:path'
 import { snapshotHtml, startViewServer, ViewRecorder } from './view.ts'
 import { alreadyInContext, dateLabel, normalizeForMatch, render, rescanForInjection } from './inject'
 import { parseMemoryBypass, MEMORY_RULES, renderCandidates } from './memory'
+import { admitChangeReflection, extractChangeReflection, parseChange, parseIntents, resolveRemindAt, REMIND_CUE_MIN } from './intent'
+import { approveInputText } from './tools-helpers'
 import {
   applyCompression,
   parseBatch,
@@ -109,7 +109,7 @@ interface State {
   pressure: number
   /** 上次称重得到的 token 数。 */
   tokens: number
-  /** 上一次压缩后各轮的处置，供 `/as-view` 查看。 */
+  /** 上一次压缩后各轮的处置，供 `/as 视图` 查看。 */
   lastView: string[]
   /** 最近一次压缩发生时的 token 数。 */
   lastViewAt: number
@@ -160,6 +160,12 @@ interface State {
   lastRecalled: string[]
   /** 身份修改刚真正写进去，下一轮要确认已经改完。 */
   changeAppliedNotice: boolean
+  /** 本轮身份修改的回执，下一跳交给主 AI。 */
+  changeNotice: string
+  /** 本轮记忆交涉的回执，下一跳交给主 AI。 */
+  memoryNotice: string
+  /** 主 AI 调用了触发器，下一轮 settle 强制跑记忆旁路（阻塞）。 */
+  forceBypass: boolean
   /** 身份修改被拒或升级后，下一轮把核心原则再给主 AI 看一次。 */
   reanchor: boolean
 }
@@ -331,6 +337,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     planPrompted: false,
     lastRecalled: [] as string[],
     changeAppliedNotice: false,
+    changeNotice: '',
+    memoryNotice: '',
+    forceBypass: false,
     reanchor: false,
   }
   let pendingWrapup: Promise<void> | undefined
@@ -367,7 +376,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       try { norm = normalizeProfileName(explicitProfile) } catch { /* keep raw */ }
       const others = listProfiles().filter(item => item.name !== norm).map(item => item.name)
       if (others.length > 0) {
-        notify(ctx, `注意：profile「${norm}」为新建空库（已有 profile：${others.join('、')}），若系拼写错误可用 /as-profile 核对。`, 'warn')
+        notify(ctx, `注意：profile「${norm}」为新建空库（已有 profile：${others.join('、')}），若系拼写错误可用 /as 套件 核对。`, 'warn')
       }
     }
     if (!viewEnabled || viewServer !== undefined) return
@@ -397,6 +406,22 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     sessionKey,
     notify,
     state,
+    askBypass: async (text: string) => {
+      const started = Date.now()
+      const key = process.env.AS_BYPASS_API_KEY ?? process.env.DEEPSEEK_API_KEY
+      if (key === undefined || key === '') {
+        return { ok: false, ms: Date.now() - started, reason: '还没有配置旁路密钥。' }
+      }
+      const reply = await summarize(
+        text.slice(0, 1200),
+        MEMORY_RULES,
+        AbortSignal.timeout(numEnv('AS_REALTIME_TIMEOUT', 12000, { min: 100, int: true })),
+      )
+      if (reply === undefined) {
+        return { ok: false, ms: Date.now() - started, reason: '旁路没有给出可用回复。' }
+      }
+      return { ok: true, reply, ms: Date.now() - started }
+    },
   })
   const gate = new PhaseGate()
   registerTools(pi, {
@@ -552,7 +577,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
    * 这里补一条 `as/slot_supersede` 审计。取代与否是数据层的事（含 `AS_SLOT=keep` 开关
    * 与「其他」兜底桶的例外），本函数只负责记审计。
    * 积压队列里的写入**不参与**槽位取代：队列行没有"落到哪个槽"这回事，
-   * 等人在 `/as-adopt` 时再说——那时它走 `adoptWrite`，不进这条路径。
+   * 等人在 `/as 写入 采纳` 时再说——那时它走 `adoptWrite`，不进这条路径。
    *
    * **积压上限**（`01` §13）：该会话 pending 已达 `AS_PENDING_MAX` 时**不再入队**，
    * 只记一次 `as/pending_overflow`（`01` 要求"不静默丢弃"——所以有审计、有回执，
@@ -967,16 +992,24 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     // 区域没变就复用上一份纪要，避免每次请求都重算
     const signature = createHash('sha256').update(JSON.stringify(old)).digest('hex')
     if (state.digestSignature !== signature) {
-      const userTurns = old.filter(message => (message as { role?: string }).role === 'user').length
-      const tools = old.filter(message => (message as { role?: string }).role === 'toolResult').length
       const budget = AbortSignal.timeout(numEnv('AS_SUMMARY_TIMEOUT', 15000, { min: 100, int: true }))
       const signal = ctx.signal === undefined ? budget : AbortSignal.any([ctx.signal, budget])
-      const text = await summarize(renderTranscript(old), choosePrompt(tools, userTurns), signal)
-      if (text !== undefined) {
-        state.digest = { text, covered: old.length }
+      const oldTurns = segmentTurns(old, { keepRecent: 0 })
+      const text = await summarize(
+        renderBatch(old, oldTurns),
+        `${TURN_RULES}\n\n本批共 ${oldTurns.length} 轮。`,
+        signal,
+      )
+      const parsed = text === undefined ? new Map() : parseBatch(text)
+      const digestText = [...parsed.entries()]
+        .sort((left, right) => left[0] - right[0])
+        .map(([index, result]) => result.kind === 'dup' ? `T${index}｜重复 T${result.of}` : `T${index}｜${result.text}`)
+        .join('\n')
+      if (digestText !== '') {
+        state.digest = { text: digestText, covered: old.length }
         state.digestSignature = signature
-        state.pendingAudit.push({ type: 'custom', customType: 'as/digest', data: { covered: old.length, chars: text.length } })
-        if (debug) process.stderr.write(`[as] digest ${old.length} messages -> ${text.length} chars\n`)
+        state.pendingAudit.push({ type: 'custom', customType: 'as/digest', data: { covered: old.length, chars: digestText.length } })
+        if (debug) process.stderr.write(`[as] digest ${old.length} messages -> ${digestText.length} chars\n`)
       } else {
         state.digest = undefined
         state.digestSignature = signature
@@ -1057,6 +1090,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       state.injected.clear()
       state.dropped.clear()
       state.planPrompted = false
+      state.memoryNotice = ''
 
       // 每 N 轮排一次维护（节拍按用户发言算，不按步数）
       state.userTurns += 1
@@ -1347,7 +1381,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     for (const path of writable ? tags : []) {
       if (asRelation.ensureTag(path) !== undefined) tagged += 1
     }
-    // 索引化提案（records/38）：维护旁路只产出 proposed，待人 `/as-facet approve` 升格
+    // 索引化提案（records/38）：维护旁路只产出 proposed，待人 `/as 索引 批准` 升格
     let faceted = 0
     for (const prop of writable ? entities : []) {
       const target = listed[prop.entry - 1]
@@ -1436,7 +1470,17 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     current: Slot[],
     ctx: unknown,
     audit: unknown[],
-  ): Promise<{ slots: Slot[]; droppedIds: string[]; audit: unknown; steps: number[] } | undefined> {
+    deal: { id: string; text: string }[] = [],
+  ): Promise<{
+    slots: Slot[]
+    droppedIds: string[]
+    audit: unknown
+    steps: number[]
+    plans: { goal: string; steps: string[] }[]
+    intents: ReturnType<typeof parseIntents>
+    digest: ReturnType<typeof parseDigest>
+    raw: string
+  } | undefined> {
     // 相位门：检索只属于阻塞相（代码强制，不靠自觉）
     const admission = gate.require('检索')
     if (!admission.ok) {
@@ -1464,7 +1508,20 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       injected.length > 0 ? injected.map((item, index) => `#${index + 1} ${item.text}`).join('\n') : '（无）',
       '',
       '【候选记忆】',
-      candidates.length > 0 ? renderCandidates(candidates) : '（无）',
+      candidates.length > 0
+        ? candidates.map(item => {
+            const long = (current.find(slot => slot.entry.id === item.id)?.entry.span === 'long') ? '｜长' : ''
+            return `  #${item.index}（${item.date}｜来源:${item.origin}${long}）${item.text}`
+          }).join('\n')
+        : '（无）',
+      '',
+      '【可交涉记忆】',
+      deal.length > 0 ? deal.map((item, index) => `#${index + 1} ${item.text}`).join('\n') : '（无）',
+      '',
+      '【长期设定】',
+      store.listAnchors().length > 0
+        ? store.listAnchors().map((anchor, index) => `#${index + 1} [${anchor.level}] ${anchor.text}`).join('\n')
+        : '（无）',
       '',
       '【本句已注入（仅供参考，不要对它输出）】',
       [...state.injected].join('、') || '（无）',
@@ -1482,6 +1539,10 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         slots: [],
         droppedIds: [],
         steps: [],
+        plans: [],
+        intents: [],
+        digest: [],
+        raw: '',
         audit: {
           type: 'custom',
           customType: 'as/realtime',
@@ -1490,10 +1551,11 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       }
     }
 
-    // 计划**创建**不在这里：它在 settle 里用独立一次调用处理（旁路无候选时会返回
-    // "（无输出）"，把计划并进去会一起丢）。这里只收 `STEP <n>`——它是对**已立计划**
-    // 的状态推进，拿得到会话文件与 audit，执行也归调用方（本函数只解析）。
-    const { drops, rewrites, usages, redacts, steps } = parseMemoryBypass(text)
+    // 计划、交涉、长记忆裁决都由阻塞相一次判断。没有候选时也要跑这一次。
+    // STEP 仍只推进已立计划；登记和打勾由调用方执行。
+    const { drops, rewrites, usages, redacts, steps, plans } = parseMemoryBypass(text)
+    const intents = parseIntents(text)
+    const digest = parseDigest(text)
 
     for (const item of redacts) {
       // 剔除自动执行，不挂等人工（D16）；但每一笔都要能解释
@@ -1549,6 +1611,10 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       slots,
       droppedIds,
       steps,
+      plans,
+      intents,
+      digest,
+      raw: text,
       audit: {
         type: 'custom',
         customType: 'as/realtime',
@@ -1721,58 +1787,196 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         : [])
       .map(content => extractText(content, ''))
       .find(text => text !== '') ?? ''
-    const planSeed = (cue?.text ?? '') + '\n' + lastUserText
-    const shouldPlan = state.rounds === 0 && store.getPlan(sessionKey(planFile)) === undefined && looksComplex(planSeed)
-    const planAdmission = shouldPlan ? gate.require('判用') : { ok: false }
-    if (debug) process.stderr.write(`[as] plan: rounds=${state.rounds} seedLen=${planSeed.length} complex=${looksComplex(planSeed)}\n`)
+    // 是否立计划交给记忆旁路（阻塞）。代码不再用阈值预筛。
+    const askPlan = realtimeOn && state.rounds === 0
+      && store.getPlan(sessionKey(planFile)) === undefined
+      && lastUserText.trim().length >= 4
+    const forced = state.forceBypass
+    state.forceBypass = false
+    if (debug) process.stderr.write(`[as] plan: rounds=${state.rounds} ask=${askPlan} userLen=${lastUserText.trim().length}\n`)
 
-    // P2-D：当本步既需要记忆旁路、又需要立计划预筛时并发调出，避免阻塞相连续串行放大首响延迟
-    const bypassJob = canInject && realtimeOn
-      ? runMemoryBypass(recallCue, slots, ctx, audit)
+    let deal = store.recall(recallCue || lastUserText, 12)
+    if (deal.length < 3) {
+      const active = store.list().filter(entry => entry.state === 'active')
+      const seen = new Set(deal.map(entry => entry.id))
+      deal = [...deal, ...active.filter(entry => !seen.has(entry.id))].slice(0, 20)
+    }
+
+    const bypassJob = realtimeOn && (canInject || askPlan || forced)
+      ? runMemoryBypass(recallCue || lastUserText, slots, ctx, audit, deal)
       : Promise.resolve(undefined)
-    const planJob = shouldPlan && planAdmission.ok
-      ? summarize(
-          planSeed.slice(0, 1200),
-          PLAN_RULES,
-          AbortSignal.timeout(numEnv('AS_PLAN_TIMEOUT', 15000, { min: 100, int: true })),
-        )
-      : Promise.resolve(undefined)
 
-    const [bypassResult, planDecided] = await Promise.all([bypassJob, planJob])
+    const bypassResult = await bypassJob
+    let planCreated = false
+    const remindsBefore = new Set(store.listReminds('pending').map(item => item.id))
 
-    if (canInject && realtimeOn) {
-      if (bypassResult === undefined) {
+    if (bypassResult === undefined) {
+      if (canInject && realtimeOn) {
         audit.push({
           type: 'custom',
           customType: 'as/memory',
           data: { skipped: true, reason: gate.violation() },
         })
-      } else {
-        slots = bypassResult.slots
-        doneSteps = bypassResult.steps
-        for (const id of bypassResult.droppedIds) state.dropped.add(id)
-        audit.push(bypassResult.audit)
       }
-    } else if (canInject) {
-      slots = []
-    }
-
-    if (shouldPlan && planAdmission.ok) {
-      const plan = planDecided === undefined ? undefined : parsePlan(planDecided)
-      if (plan !== undefined && asPlan.savePlan(sessionKey(planFile), plan.goal, plan.steps, plan.openQuestions)) {
+    } else {
+      if (canInject) {
+        slots = bypassResult.slots
+        for (const id of bypassResult.droppedIds) state.dropped.add(id)
+      }
+      doneSteps = bypassResult.steps
+      audit.push(bypassResult.audit)
+      const plan = bypassResult.plans[0]
+      if (askPlan && plan !== undefined && asPlan.savePlan(sessionKey(planFile), plan.goal, plan.steps, '')) {
+        planCreated = true
         audit.push({
           type: 'custom',
           customType: 'as/plan',
           data: { action: 'created', goal: plan.goal, steps: plan.steps.length },
         })
         if (debug) process.stderr.write(`[as] plan: 立计划「${plan.goal}」${plan.steps.length} 步\n`)
-      } else if (debug) {
-        process.stderr.write(`[as] plan: 预筛通过但未立计划（${planDecided === undefined ? '旁路不可用' : planDecided.slice(0, 40)}）\n`)
+      }
+      const notices: string[] = []
+      for (const intent of bypassResult.intents) {
+        if (intent.kind === 'link_name' || intent.kind === 'unlink_name') {
+          const left = store.findByName(intent.name ?? '')
+          const right = store.findByName(intent.name2 ?? '')
+          if (left.length !== 1 || right.length !== 1) {
+            notices.push('这两件事我对不准，请再说具体一点。')
+            continue
+          }
+          if (intent.kind === 'link_name') {
+            asRelation.addLink(left[0].id, right[0].id)
+            notices.push('已经把这两件事联系起来。')
+          } else {
+            asRelation.removeLink(left[0].id, right[0].id)
+            notices.push('已经取消这两件事的联系。')
+          }
+          audit.push({ type: 'custom', customType: 'as/intent', data: { kind: intent.kind, id: left[0].id } })
+          continue
+        }
+        const picked = intent.index === undefined ? undefined : deal[intent.index - 1]
+        if (picked === undefined) continue
+        if (intent.kind === 'forget') {
+          asSuppress.suppress(picked.id)
+          notices.push('以后不会再主动提起这件事。')
+        } else if (intent.kind === 'revise' && intent.text !== undefined && intent.text.trim().length >= 4) {
+          const replacement = writeMemory(state.sessionFile, intent.text, {
+            origin: 'human',
+            salience: 0.7,
+            reason: 'revise',
+          })
+          if (replacement !== undefined) asSupersede.supersede(picked.id, replacement)
+          notices.push('已经改成新的说法，旧的还留着可查。')
+        } else if (intent.kind === 'remind') {
+          if (!slots.some(slot => slot.entry.id === picked.id)) {
+            slots = [...slots, { entry: picked, index: slots.length + 1, text: picked.text }]
+          }
+        } else if (intent.kind === 'remind_at') {
+          const resolved = resolveRemindAt(intent.when ?? '')
+          if (resolved !== undefined) {
+            asMemory.addRemind({ entryId: picked.id, kind: 'at', dueAt: resolved.dueAt, say: intent.when ?? '' })
+            notices.push(`记下了，到${resolved.label}再提起。`)
+          } else {
+            notices.push('这个时间我没听清，可以说得更具体一点。')
+          }
+        } else if (intent.kind === 'remind_when') {
+          const cue = (intent.cue ?? '').trim()
+          if (cue.replace(/\s+/gu, '').length >= REMIND_CUE_MIN) {
+            asMemory.addRemind({ entryId: picked.id, kind: 'when', cue, say: cue })
+            notices.push(`记下了，再遇到「${cue}」时提起。`)
+          } else {
+            notices.push('要等到哪件事出现，我没听清。')
+          }
+        } else if (intent.kind === 'link' || intent.kind === 'unlink') {
+          const second = intent.index2 === undefined ? undefined : deal[intent.index2 - 1]
+          if (second === undefined) continue
+          if (intent.kind === 'link') {
+            asRelation.addLink(picked.id, second.id)
+            notices.push('已经把这两件事联系起来。')
+          } else {
+            asRelation.removeLink(picked.id, second.id)
+            notices.push('已经取消这两件事的联系。')
+          }
+        }
+        audit.push({ type: 'custom', customType: 'as/intent', data: { kind: intent.kind, id: picked.id } })
+      }
+      if (notices.length > 0) state.memoryNotice = [...new Set(notices)].join('\n')
+      const change = parseChange(bypassResult.raw)
+      if (change.index !== undefined && change.newText !== undefined) {
+        const admitted = admitChangeReflection(extractChangeReflection(`${lastUserText}\n${cueText}`))
+        const anchors = store.listAnchors()
+        const target = anchors[change.index - 1]
+        if (!admitted.ok || target === undefined) {
+          state.changeNotice = admitted.ok
+            ? '没能对上要改的长期设定，这次没有提交。'
+            : admitted.message
+        } else {
+          const id = asAnchor.addChange({
+            kind: 'revise',
+            anchorId: target.id,
+            newText: change.newText,
+            reason: admitted.reason,
+            reflection: admitted.reflection,
+            normalized: change.normalized,
+          })
+          if (id !== undefined) {
+            const recentChanges = store.recentChangeCount(30 * 60_000)
+            const judgedInput = approveInputText({
+              say: change.newText,
+              reflection: admitted.reflection,
+              oldText: target.text,
+              newText: change.newText,
+              history: store.listChanges().filter(item => item.status === 'applied'),
+            })
+            const judged = await summarize(
+              judgedInput.input,
+              judgedInput.prompt,
+              AbortSignal.timeout(numEnv('AS_APPROVER_TIMEOUT', 15000, { min: 100, int: true })),
+            )
+            let verdict = judged === undefined
+              ? { verdict: 'clarify' as const, reason: '审批者不可用' }
+              : judgedInput.parseVerdict(judged)
+            if (recentChanges >= 2 && verdict.verdict === 'approve') {
+              verdict = { verdict: 'clarify', reason: '短时间内多次提出身份修改，先停住再核对' }
+            }
+            const cooldown = verdict.risk === 'major'
+              ? numEnv('AS_CHANGE_COOLDOWN_MIN', 10, { min: 0 }) * 60_000
+              : 0
+            const turnNow = Number(store.getMeta('turn_total') ?? 0)
+            asAnchor.judgeChange(id, verdict.verdict, verdict.reason, {
+              risk: verdict.risk,
+              applyAt: verdict.verdict === 'approve' ? Date.now() + cooldown : 0,
+              applyTurn: verdict.verdict === 'approve' ? turnNow + cooldownTurns : 0,
+            })
+            audit.push({
+              type: 'custom',
+              customType: 'as/change',
+              data: {
+                id,
+                verdict: verdict.verdict,
+                risk: verdict.risk ?? null,
+                reason: verdict.reason,
+                normalized: verdict.normalized ?? change.normalized ?? '',
+              },
+            })
+            if (verdict.verdict === 'approve') {
+              const waiting = (verdict.risk === 'major' && numEnv('AS_CHANGE_COOLDOWN_MIN', 10, { min: 0 }) > 0)
+                || cooldownTurns > 0
+              state.changeNotice = waiting ? '已经受理，到期后才会生效。' : '已经受理。'
+            } else if (verdict.verdict === 'reject') {
+              state.reanchor = true
+              state.changeNotice = '这条改动没有通过。'
+            } else {
+              if (recentChanges >= 2) state.reanchor = true
+              state.changeNotice = '这条改动还需要更清楚的依据，先放着。'
+            }
+          }
+        }
       }
     }
+    if (!canInject || !realtimeOn) slots = canInject ? [] : slots
 
     const planNow = store.getPlan(sessionKey(planFile))
-    const needPlanFirst = looksComplex(planSeed) && planNow === undefined && state.rounds === 0
 
     // 步骤推进：`STEP <n>` 是旁路说"第 n 步已经做完、并且验过"。
     // 只由代码写 `✓`（`completeStep` 幂等：已打勾的返回 false，重复报送不会叠加）。
@@ -1811,22 +2015,14 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       }
     }
 
-    // 长条目裁决（D10 / §4.1）：long 不得直接塞，交旁路在 full/excerpt/summary/skip 里挑
+    // 长条目裁决（D10 / §4.1）：由同一次阻塞旁路给出 DECIDE，不再另开调用
     const longOnes = finalPicked.filter(entry => entry.span === 'long')
     if (longOnes.length > 0) {
-      const listed = longOnes
-        .map((entry, at) => `#${at + 1}「${entry.text.slice(0, 800)}」${entry.text.length > 800 ? '…' : ''}`)
-        .join('\n\n')
-      const budget = AbortSignal.timeout(numEnv('AS_DIGEST_TIMEOUT', 15000, { min: 100, int: true }))
-      const decided = await summarize(
-        [`【本轮线索】${cueText.slice(0, 400)}`, '', '【待裁决的长记忆】', listed].join('\n'),
-        DIGEST_RULES,
-        budget,
-      )
-      const decisions = decided === undefined ? [] : parseDigest(decided)
+      const decisions = bypassResult?.digest ?? []
       const byId = new Map<string, { entry: typeof longOnes[number]; mode: 'full' | 'excerpt' | 'summary'; text: string }>()
       longOnes.forEach((entry, at) => {
-        const decision = decisions.find(item => item.index === at + 1)
+        const slotIndex = slots.find(slot => slot.entry.id === entry.id)?.index
+        const decision = decisions.find(item => item.index === slotIndex) ?? decisions.find(item => item.index === at + 1)
         const fallback = `${entry.text.slice(0, 240)}…`
         const mode = decision?.mode === 'skip'
           ? 'skip'
@@ -1871,7 +2067,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     // 放在旁路裁决之后，避免预约被当成普通候选 DROP 掉。
     for (const staleId of store.staleReminds()) asMemory.cancelRemind(staleId)
     const remindHaystack = `${lastUserText}\n${cueText}`
-    const dueReminds = store.dueReminds(Date.now(), remindHaystack).slice(0, 2)
+    const dueReminds = store.dueReminds(Date.now(), remindHaystack)
+      .filter(item => remindsBefore.has(item.id))
+      .slice(0, 2)
     const firedRemindIds: string[] = []
     for (const item of dueReminds) {
       const existing = finalPicked.find(entry => entry.id === item.entry.id)
@@ -1925,22 +2123,31 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     recordView(ctx, safePicked)
 
     const extraMessages: { type: 'custom_message'; customType: string; content: string; display: false }[] = []
-    if (needPlanFirst && !state.planPrompted) {
-      state.planPrompted = true
-      extraMessages.push({
-        type: 'custom_message',
-        customType: 'as/plan',
-        content: PLAN_FIRST_PROMPT,
-        display: false,
-      })
-      audit.push({ type: 'custom', customType: 'as/plan', data: { action: 'need_plan' } })
-    } else if (planNow !== undefined && state.rounds === 0 && shouldPlan) {
+    if (planCreated && planNow !== undefined && state.rounds === 0) {
       extraMessages.push({
         type: 'custom_message',
         customType: 'as/plan',
         content: '计划已经写下。先按计划推进，再继续作答。',
         display: false,
       })
+    }
+    if (state.memoryNotice !== '') {
+      extraMessages.push({
+        type: 'custom_message',
+        customType: 'as/intent',
+        content: state.memoryNotice,
+        display: false,
+      })
+      state.memoryNotice = ''
+    }
+    if (state.changeNotice !== '') {
+      extraMessages.push({
+        type: 'custom_message',
+        customType: 'as/change',
+        content: state.changeNotice,
+        display: false,
+      })
+      state.changeNotice = ''
     }
     if (state.changeAppliedNotice) {
       state.changeAppliedNotice = false

@@ -3780,7 +3780,7 @@ export class Store {
    * 不会因为某次提问而改变；每轮重判既费一次调用，又会给出前后不一致的答案。
    * @param id - 条目 id。
    * @param verdict - `doc` / `memory`。
-   * @param reason - 一句话理由（人用 `/as-memory` 看）。
+   * @param reason - 一句话理由（人用 `/as 记忆` 看）。
    */
   setDocVerdict(id: string, verdict: 'doc' | 'memory', reason: string): void {
     this.db

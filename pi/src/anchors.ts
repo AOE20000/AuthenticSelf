@@ -73,6 +73,8 @@ export function renderAnchors(anchors: readonly { level: string; text: string }[
     for (const anchor of l2) lines.push(`- ${anchor.text}`)
   }
   lines.push('', '遇到复杂的事，先把目标和步骤想清楚，再继续作答。')
+  lines.push('忘掉、修正、想起、联系，或改身份和长期原则，在思考里提出即可。')
+  lines.push('改身份或长期原则时，先写清为什么现在改、不改会怎样、会导致什么。')
   lines.push('若与当前对话无关，忽略即可；不要复述这些内容本身。')
   return lines.join('\n')
 }

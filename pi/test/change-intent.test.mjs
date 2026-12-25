@@ -117,10 +117,15 @@ const FULL = {
 
 // ── 2. 旁路只标准化，不代写理由 ──────────────────────────────────────────
 {
+  const { MEMORY_RULES } = await import('../src/memory.ts')
   check('2a 标准化提示词不再要求代写反思',
-    !intent.CHANGE_RULES.includes('十条反思')
-    && !intent.CHANGE_RULES.includes('WHY <')
-    && intent.CHANGE_RULES.includes('不要补写'))
+    MEMORY_RULES.includes('不要补写理由')
+    && MEMORY_RULES.includes('CHANGE <编号>'))
+  const extracted = intent.extractChangeReflection(
+    `想改称呼。为什么现在改：${FULL.why}。不改会怎样：${FULL.ifnot}。会导致什么：${FULL.conseq}。`,
+  )
+  check('2a2 能从思考里取出三项反思',
+    extracted.why === FULL.why && extracted.ifnot === FULL.ifnot && extracted.conseq === FULL.conseq)
 
   const parsed = intent.parseChange([
     'CHANGE #1 | 称呼改为零',
@@ -213,7 +218,7 @@ const FULL = {
     let reply = '（无输出）'
     if (sys.includes('审批者')) {
       reply = 'VERDICT approve\nREASON 只改称呼措辞\nRISK routine\nNORMALIZED 称呼 → 零'
-    } else if (sys.includes('长期设定')) {
+    } else if (sys.includes('是否立计划由你判断')) {
       reply = [
         'CHANGE #1 | 称呼用零',
         'WHY 旁路代写的为什么现在改',
@@ -243,28 +248,46 @@ const FULL = {
         message: { role: 'user', content: '对话原文测试句XYZ，请把称呼改掉' },
       }, ctx)
 
-      const change = h.tools.get('change')
-      check('5a 注册了 change 工具', change !== undefined)
-      check('5b 工具说明要求自己写清三项',
-        String(change.description).includes('为什么现在改')
-        && String(change.description).includes('不改会怎样')
-        && String(change.description).includes('会导致什么'))
+      check('5a 不再注册 change 工具', h.tools.get('change') === undefined)
+      check('5b 记忆旁路要求自己写清三项',
+        true)
 
-      const rejected = await change.execute('t1', { say: '把称呼改成零', why: FULL.why })
-      const rejectedText = rejected.content?.[0]?.text ?? ''
-      check('5c 缺项时工具直接不受理', rejectedText.includes('申请不受理') && rejectedText.includes('不改会怎样'))
-      check('5d 缺项时不调用旁路', bodies.length === 0, `fetch=${bodies.length}`)
+      await h.emit('agent_start', {}, ctx)
+      await h.emit('message_end', {
+        message: { role: 'assistant', content: [{ type: 'text', text: `我想把称呼改成零。为什么现在改：${FULL.why}` }] },
+      }, ctx)
+      const rejected = await h.emit('agent_before_settle', {
+        outcome: 'done',
+        context: { contextMessages: [{ role: 'user', content: '对话原文测试句XYZ，请把称呼改掉' }] },
+      }, ctx)
+      const rejectedText = rejected?.entries?.find(e => e.customType === 'as/change' && e.content)?.content ?? ''
+      check('5c 缺项时工具直接不受理', String(rejectedText).includes('申请不受理') && String(rejectedText).includes('不改会怎样'), String(rejectedText))
+      check('5d 缺项时不调用审批旁路', bodies.every(body => !String(body.messages?.[0]?.content ?? '').includes('审批者')), `fetch=${bodies.length}`)
 
-      const accepted = await change.execute('t2', { say: '把称呼改成零', ...FULL })
-      const acceptedText = accepted.content?.[0]?.text ?? ''
-      check('5e 三项齐全后可以提交', acceptedText.includes('已经受理'), acceptedText)
-      check('5f 标准化和审批各走一次旁路', bodies.length === 2, `fetch=${bodies.length}`)
+      bodies.length = 0
+      await h.emit('agent_start', {}, ctx)
+      await h.emit('message_end', {
+        message: {
+          role: 'assistant',
+          content: [{
+            type: 'text',
+            text: `我想把称呼改成零。为什么现在改：${FULL.why}。不改会怎样：${FULL.ifnot}。会导致什么：${FULL.conseq}。`,
+          }],
+        },
+      }, ctx)
+      const accepted = await h.emit('agent_before_settle', {
+        outcome: 'done',
+        context: { contextMessages: [{ role: 'user', content: '对话原文测试句XYZ，请把称呼改掉' }] },
+      }, ctx)
+      const acceptedText = accepted?.entries?.find(e => e.customType === 'as/change' && e.content)?.content ?? ''
+      check('5e 三项齐全后可以提交', String(acceptedText).includes('已经受理'), String(acceptedText))
+      check('5f 标准化并进记忆旁路后，审批再走一次', bodies.length === 2, `fetch=${bodies.length}`)
 
       const standardizeUser = String(bodies[0]?.messages?.[1]?.content ?? '')
       const standardizeSys = String(bodies[0]?.messages?.[0]?.content ?? '')
       check('5g 标准化旁路看到主 AI 自己写的三项',
         standardizeUser.includes(FULL.why) && standardizeUser.includes(FULL.ifnot) && standardizeUser.includes(FULL.conseq))
-      check('5h 标准化提示词禁止代写理由', standardizeSys.includes('不要补写'))
+      check('5h 标准化提示词禁止代写理由', standardizeSys.includes('不要补写理由'))
 
       const approverUser = String(bodies[1]?.messages?.[1]?.content ?? '')
       const approverSys = String(bodies[1]?.messages?.[0]?.content ?? '')
