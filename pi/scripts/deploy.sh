@@ -120,6 +120,6 @@ cat <<'EOF'
 
 下一步：
   1. 开一个新的终端（setx 只对新进程生效）
-  2. pi 里输入 /as-view 看"主 AI 实际看到了什么"；/as-memory 看记忆库
+  2. pi 里输入 /as 视图 看主 AI 实际看到了什么；/as 记忆 看记忆库
   3. 库文件在 <agent-dir>/authentic-self/memory.db（AS_DB 可改）
 EOF

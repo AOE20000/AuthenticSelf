@@ -133,6 +133,7 @@ const METHOD_CAPABILITY = {
   decideChange: 'anchor.write',
   // 归档指针（压缩侧）
   addArchiveRefs: 'pointer.write',
+  updateArchiveSummary: 'pointer.write',
   // 会话信任与积压（人侧命令；积压队列与信任等级是一套东西）
   setTrust: 'trust.write',
   enqueueWrite: 'trust.write',
@@ -167,7 +168,7 @@ const READ_METHODS = [
   'getMeta', 'pendingInjections', 'listAnchors', 'listNotes', 'getTrust',
   'listPendingWrites', 'effectiveTrust', 'linkedEntries', 'listChanges',
   'dueChanges', 'verifyAudit', 'recentAudit', 'redactionAudit', 'redactions',
-  'getPlan', 'archiveRefs', 'searchArchive', 'scanForSecrets', 'turnMarks',
+  'getPlan', 'archiveRefs', 'searchArchive', 'shortArchivePointers', 'scanForSecrets', 'turnMarks',
   'entryTags', 'verifyEntryTag',
   'trees', 'treeOf', 'mounts', 'globalPathOf', 'reachableTrees', 'resolveTag',
   'facetsOf', 'listFacets',
@@ -2688,6 +2689,9 @@ export class Store {
   addNote(sessionFile: string, text: string): string | undefined {
     const body = text.trim()
     if (body === '' || sessionFile === '') return undefined
+    const existing = this.db.prepare('SELECT id FROM note WHERE session_file = ? AND text = ?')
+      .get(sessionFile, body) as unknown as { id: string } | undefined
+    if (existing !== undefined) return existing.id
     this.counter += 1
     const id = `n-${Date.now().toString(36)}-${this.counter}`
     this.db.prepare('INSERT INTO note (id, session_file, text, created) VALUES (?, ?, ?, ?)').run(id, sessionFile, body, Date.now())
@@ -3256,7 +3260,7 @@ export class Store {
     const rows = this.db
       .prepare(`SELECT m.*, t.path AS tag_path FROM prefetch p
         JOIN memory_entry m ON m.id = p.entry_id LEFT JOIN tag t ON t.id = m.tag_id
-        WHERE p.turn = ? ORDER BY p.rank`)
+        WHERE p.turn = ? AND m.state = 'active' ORDER BY p.rank`)
       .all(turn) as unknown as Row[]
     this.db.prepare('DELETE FROM prefetch WHERE turn = ?').run(turn)
     return rows.map(row => toEntry(row))
@@ -3503,6 +3507,31 @@ export class Store {
         Date.now(),
       )
     }
+  }
+
+  /** 把过短的旧摘要补成更完整的一轮摘录。只加长，不改短。 */
+  updateArchiveSummary(sessionFile: string, turnTs: number, summary: string): boolean {
+    const body = scrubSecrets(summary).text.trim()
+    if (sessionFile === '' || body === '') return false
+    const row = this.db.prepare('SELECT summary FROM archive_pointer WHERE session_file = ? AND turn_ts = ?')
+      .get(sessionFile, turnTs) as unknown as { summary: string } | undefined
+    if (row === undefined || body.length <= row.summary.length) return false
+    this.db.prepare('UPDATE archive_pointer SET summary = ? WHERE session_file = ? AND turn_ts = ?')
+      .run(body, sessionFile, turnTs)
+    return true
+  }
+
+  /** 摘要仍短于上限的归档指针，供按原文补全旧的 200 字摘要。 */
+  shortArchivePointers(maxSummary = 1200, limit = 2000): { turnTs: number; summary: string; chars: number; sessionFile: string }[] {
+    const rows = this.db
+      .prepare('SELECT turn_ts, summary, chars, session_file FROM archive_pointer WHERE length(summary) < ? ORDER BY turn_ts DESC LIMIT ?')
+      .all(maxSummary, limit) as unknown as { turn_ts: number; summary: string; chars: number; session_file: string }[]
+    return rows.map(row => ({
+      turnTs: Number(row.turn_ts),
+      summary: row.summary,
+      chars: Number(row.chars),
+      sessionFile: row.session_file,
+    }))
   }
 
   /** 全部归档指针（默认上限 5000，供分阶段下钻）。 */

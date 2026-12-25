@@ -69,7 +69,10 @@ export function unrecoverable(reason: UnrecoverableReason, detail = ''): string 
 }
 
 /** 粒度：从粗到细。 */
-export type Grain = 'all' | 'year' | 'month' | 'week' | 'day' | 'hour'
+export type Grain = 'all' | 'year' | 'month' | 'week' | 'day' | 'hour' | 'invalid'
+
+/** 时间键写错时的说明。 */
+export const TIME_KEY_HELP = '时间格式不对。请用 2026、2026-12、2026-W52、2026-12-25 或 2026-12-25T19。'
 
 /** 一个时间戳在各级粒度下的标签。 */
 interface Slots {
@@ -82,6 +85,29 @@ interface Slots {
 }
 
 const pad = (value: number): string => String(value).padStart(2, '0')
+
+/** 归档摘要落库上限。要盖住一轮里靠后的关键词，不能只留开头。 */
+export const ARCHIVE_SUMMARY_CHARS = 1200
+
+/** 时间下钻给出的原文片段上限。 */
+export const ARCHIVE_EXCERPT_CHARS = 1200
+
+/**
+ * 本机时区的日期时间。归档下钻、线索摘要、备注共用这一套，避免一处 UTC、一处本地。
+ * @param timestamp - 毫秒时间戳。
+ * @param withMinutes - 是否带时分。
+ */
+export function localStamp(timestamp: number, precision: boolean | 'day' | 'minute' | 'second' = 'minute'): string {
+  const date = new Date(timestamp)
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  const level = precision === false || precision === 'day'
+    ? 'day'
+    : precision === 'second' ? 'second' : 'minute'
+  if (level === 'day') return day
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (level === 'minute') return `${day} ${clock}`
+  return `${day} ${clock}:${pad(date.getSeconds())}`
+}
 
 /**
  * ISO 周：`2026-W43`。
@@ -122,7 +148,7 @@ export function grainOf(key: string): { grain: Grain; value: string } {
   if (/^\d{4}-W\d{2}$/u.test(trimmed)) return { grain: 'week', value: trimmed }
   if (/^\d{4}-\d{2}-\d{2}$/u.test(trimmed)) return { grain: 'day', value: trimmed }
   if (/^\d{4}-\d{2}-\d{2}T\d{2}$/u.test(trimmed)) return { grain: 'hour', value: trimmed }
-  return { grain: 'all', value: '' }
+  return { grain: 'invalid', value: trimmed }
 }
 
 /** 当前层用哪个字段过滤（all 层不过滤）。 */
@@ -133,10 +159,11 @@ const SELF: Record<Grain, keyof Slots | undefined> = {
   week: 'week',
   day: 'day',
   hour: 'hour',
+  invalid: undefined,
 }
 
 /** 下一层按哪个字段分组。 */
-const NEXT: Record<Exclude<Grain, 'hour'>, keyof Slots> = {
+const NEXT: Record<Exclude<Grain, 'hour' | 'invalid'>, keyof Slots> = {
   all: 'year',
   year: 'month',
   month: 'week',
@@ -166,6 +193,7 @@ export async function renderArchiveView(
   if (refs.length === 0) return unrecoverable('empty-archive')
 
   const { grain, value } = grainOf(key)
+  if (grain === 'invalid') return `${TIME_KEY_HELP}收到的是「${value}」。`
   const selfField = SELF[grain]
   const scope = selfField === undefined ? refs : refs.filter(ref => slotsOf(ref.turnTs)[selfField] === value)
   if (scope.length === 0) return unrecoverable('bucket-empty', `「${key.trim() || '所有'}」`)
@@ -174,13 +202,13 @@ export async function renderArchiveView(
 
   // 命中过少 → 直接给片段，不机械下钻（§7.3）。"时"层本来该给片段。
   if (grain === 'hour' || scope.length <= 3) {
-    const picks = scope.slice(0, 3)
+    const picks = grain === 'hour' ? scope : scope.slice(0, 3)
     const parts = await Promise.all(picks.map(async ref => `${detailOf(ref)}\n${await excerpt(ref)}`))
     const reason = grain === 'hour' ? `${scope.length} 段` : `只有 ${scope.length} 段，直接给片段`
     return `${heading}：${reason}\n${parts.join('\n\n')}`
   }
 
-  const nextField = NEXT[grain]
+  const nextField = NEXT[grain as Exclude<Grain, 'hour' | 'invalid'>]
   const groups = new Map<string, ArchiveRef[]>()
   for (const ref of scope) {
     const label = slotsOf(ref.turnTs)[nextField]
@@ -190,7 +218,7 @@ export async function renderArchiveView(
   }
   const ordered = [...groups.entries()].sort((left, right) => right[0].localeCompare(left[0]))
   const body = ordered.map(([label, items]) => `${label}：${items.length} 段`).join('\n')
-  const hint: Record<Exclude<Grain, 'hour'>, string> = {
+  const hint: Record<Exclude<Grain, 'hour' | 'invalid'>, string> = {
     all: '再问「年份」看月份',
     year: '再问「年-月」看周',
     month: '再问「年-W周」看天',
@@ -225,11 +253,20 @@ export function renderNoteSearch(
   if (hits.length === 0) {
     return `没有备注提到「${keyword}」。备注只匹配人写的注脚，不搜对话正文。`
   }
-  return hits
-    .map(note => {
-      const file = note.sessionFile.split(/[\/]/u).pop() ?? ''
-      const count = counts.get(note.sessionFile) ?? 0
-      return `- ${note.text}\n  ↳ ${file}（该会话有 ${count} 段被移出）`
+  const groups = new Map<string, NoteRef[]>()
+  for (const note of hits) {
+    const bucket = groups.get(note.text)
+    if (bucket === undefined) groups.set(note.text, [note])
+    else bucket.push(note)
+  }
+  return [...groups.entries()]
+    .map(([text, items]) => {
+      const lines = items.map(note => {
+        const file = note.sessionFile.split(/[\/]/u).pop() ?? ''
+        const count = counts.get(note.sessionFile) ?? 0
+        return `  ↳ ${localStamp(note.created, 'second')} ${file}（该会话有 ${count} 段被移出）`
+      })
+      return `- ${text}\n${lines.join('\n')}`
     })
     .join('\n')
 }
@@ -243,13 +280,13 @@ export function renderNoteSearch(
  * @param maxChars - 最多返回多少字。
  * @returns 原文片段；取不到时给出说明。
  */
-export async function readExcerpt(sessionFile: string, turnTs: number, maxChars = 600): Promise<string> {
+export async function readExcerpt(sessionFile: string, turnTs: number, maxChars = ARCHIVE_EXCERPT_CHARS): Promise<string> {
   const { readFile } = await import('node:fs/promises')
   let raw = ''
   try {
     raw = await readFile(sessionFile, 'utf8')
   } catch (error) {
-    return unrecoverable('source-gone', String((error as Error).message ?? error).slice(0, 80))
+    return unrecoverable('source-gone', String((error as Error).message ?? error).slice(0, 300))
   }
   const parts: string[] = []
   let started = false
@@ -275,9 +312,12 @@ export async function readExcerpt(sessionFile: string, turnTs: number, maxChars 
         ? content.map(block => String((block as { text?: string }).text ?? '')).join('')
         : ''
     if (text.trim() !== '') parts.push(`[${message.role ?? '?'}] ${text.trim()}`)
-    if (parts.join('\n').length > maxChars) break
   }
-  if (parts.length === 0) return unrecoverable('range-empty', new Date(turnTs).toISOString().slice(0, 16).replace('T', ' '))
+  if (parts.length === 0) return unrecoverable('range-empty', localStamp(turnTs))
   const joined = parts.join('\n')
-  return joined.length > maxChars ? `${joined.slice(0, maxChars)}…（截断）` : joined
+  if (joined.length <= maxChars) return joined
+  // 超长时保留开头和结尾，避免关键词只出现在后文时既搜得到摘要、片段里却看不到。
+  const head = Math.max(1, Math.floor(maxChars * 0.6))
+  const tail = Math.max(1, maxChars - head)
+  return `${joined.slice(0, head)}…\n${joined.slice(-tail)}…（截断，中间省略）`
 }

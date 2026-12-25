@@ -45,7 +45,8 @@ import { PhaseGate } from './phase'
 import { applyRedactions, scrubSecrets } from './redact'
 import { resolve } from 'node:path'
 import { snapshotHtml, startViewServer, ViewRecorder } from './view.ts'
-import { alreadyInContext, dateLabel, normalizeForMatch, render, rescanForInjection } from './inject'
+import { ARCHIVE_SUMMARY_CHARS } from './archive'
+import { alreadyCoveredByAnswer, alreadyInContext, dateLabel, normalizeForMatch, render, rescanForInjection } from './inject'
 import { parseMemoryBypass, MEMORY_RULES, renderCandidates } from './memory'
 import { admitChangeReflection, extractChangeReflection, parseChange, parseIntents, resolveRemindAt, REMIND_CUE_MIN } from './intent'
 import { approveInputText } from './tools-helpers'
@@ -173,6 +174,9 @@ interface State {
 /** 锚点块的开头，用来判断这个会话是不是已经注入过。 */
 const ANCHOR_MARK = '以下是本系统的核心锚点'
 
+/** 记忆注入块的开头。回答前放进上下文，避免答完再续一步逼主 AI 复述。 */
+const MEMORY_MARK = '以下是从长期记忆中浮现的内容'
+
 /**
  * 上下文里是否已有锚点块。
  *
@@ -183,12 +187,16 @@ function hasAnchorBlock(messages: readonly unknown[]): boolean {
   return messages.some(message => plainText(message).startsWith(ANCHOR_MARK))
 }
 
+function hasMemoryBlock(messages: readonly unknown[]): boolean {
+  return messages.some(message => plainText(message).startsWith(MEMORY_MARK))
+}
+
 /** 取消息里的纯文本（用户发言用）。 */
 function plainText(message: unknown): string {
   return extractText((message as { content?: unknown }).content, '\n')
 }
 
-/** 从消息内容里取推理；没有推理就退回正文。 */
+/** 从消息内容里取推理；没有推理就退回正文。Pi 的思考块是 `thinking`，字段也可能叫 `thinking`。 */
 function readMessage(message: unknown): { text: string; kind: 'reasoning' | 'fallback' } | undefined {
   const content = (message as { content?: unknown }).content
   if (!Array.isArray(content)) {
@@ -196,15 +204,23 @@ function readMessage(message: unknown): { text: string; kind: 'reasoning' | 'fal
       ? { text: content.trim(), kind: 'fallback' }
       : undefined
   }
-  const pick = (type: string): string => content
-    .filter(block => (block as { type?: string }).type === type)
-    .map(block => String((block as { text?: string }).text ?? ''))
+  const pick = (types: readonly string[]): string => content
+    .filter(block => types.includes(String((block as { type?: string }).type ?? '')))
+    .map(block => {
+      const item = block as { text?: string; thinking?: string }
+      return String(item.thinking ?? item.text ?? '')
+    })
     .join('\n')
     .trim()
-  const reasoning = pick('reasoning')
+  const reasoning = pick(['reasoning', 'thinking'])
   if (reasoning.length > 0) return { text: reasoning, kind: 'reasoning' }
-  const text = pick('text')
+  const text = pick(['text'])
   return text.length > 0 ? { text, kind: 'fallback' } : undefined
+}
+
+/** 思考或用户原话里是否明确提出了记忆交涉。旁路误报时，代码不再执行。 */
+function asksMemoryAction(text: string): boolean {
+  return /忘掉|别再提|不要再提|不再提起|记错|改成|修正|想起|提醒我|联系起来|建立联系|取消联系|解除联系|有关联/u.test(text)
 }
 
 /**
@@ -426,6 +442,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
   const gate = new PhaseGate()
   registerTools(pi, {
     store,
+    refreshArchiveSummary: (sessionFile, turnTs, summary) => asPointer.updateArchiveSummary(sessionFile, turnTs, summary),
     gate,
     asSuppress,
     asSupersede,
@@ -836,6 +853,49 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     return [anchorBlock, ...messages]
   }
 
+  async function attachTurnMemory(messages: readonly unknown[]): Promise<unknown[] | undefined> {
+    if (!realtimeOn || state.policy === 'frozen' || hasMemoryBlock(messages)) return undefined
+    const lastUser = [...messages].reverse()
+      .flatMap(message => (message as { role?: string }).role === 'user'
+        ? [(message as { content?: unknown }).content]
+        : [])
+      .map(content => extractText(content, ''))
+      .find(text => text !== '' && !text.startsWith(ANCHOR_MARK) && !text.startsWith(MEMORY_MARK) && !text.startsWith('【当前计划】')) ?? ''
+    if (lastUser.trim().length < 4) return undefined
+
+    const exclude = new Set([...state.injected, ...state.dropped])
+    const prefetched = asMemory.takePrefetch(Number(store.getMeta('turn_total') ?? 0))
+    const recalled = store.recall(lastUser, perRecall * 3, exclude, { history: true })
+    const seen = new Set(prefetched.map(entry => entry.id))
+    const ranked = [...prefetched.filter(entry => entry.state === 'active'), ...recalled.filter(entry => !seen.has(entry.id))]
+    const normalizedContext = normalizeForMatch(messages.map(message => plainText(message)).join('\n'))
+    const picked = ranked
+      .filter(entry => entry.state !== 'suppressed' && entry.state !== 'merged')
+      .filter(entry => !alreadyInContext(entry.text, normalizedContext))
+      .slice(0, perRecall)
+    if (picked.length === 0) return undefined
+
+    const safe = picked.map(entry => {
+      const out = rescanForInjection({ text: entry.text, summary: entry.summary }, scrubSecrets)
+      return { ...entry, text: out.text, summary: out.summary ?? entry.summary }
+    })
+    state.rounds += 1
+    for (const entry of safe) state.injected.add(entry.id)
+    asAudit.logInjection(safe.map(entry => entry.id))
+    state.pendingAudit.push({
+      type: 'custom',
+      customType: 'as/injection',
+      data: { round: state.rounds, ids: safe.map(entry => entry.id), cue: 'context', outcome: 'before_answer' },
+    })
+    const block = { role: 'user', content: [{ type: 'text', text: render(safe, state.rounds) }] }
+    markProtected(block, 'memory')
+    const lastUserIndex = [...messages].map((message, index) => ({ message, index }))
+      .reverse()
+      .find(item => (item.message as { role?: string }).role === 'user')?.index
+    if (lastUserIndex === undefined) return [...messages, block]
+    return [...messages.slice(0, lastUserIndex + 1), block, ...messages.slice(lastUserIndex + 1)]
+  }
+
   pi.on('context', async (event, ctx) => {
     // 信任与积压挂在会话上：这里每请求刷新一次，收尾相（无 ctx）才有得用
     state.sessionFile = sessionFileOf(ctx)
@@ -867,7 +927,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       })
     }
 
-    const viewChanged = planned !== undefined || anchored !== undefined || redacted.hits > 0
+    const memoryAttached = await attachTurnMemory(redacted.messages as unknown[])
+    if (memoryAttached !== undefined) redacted.messages = memoryAttached as typeof redacted.messages
+    const viewChanged = planned !== undefined || anchored !== undefined || redacted.hits > 0 || memoryAttached !== undefined
     const baseViewOrUndefined = (): { messages: never[] } | undefined =>
       viewChanged ? { messages: redacted.messages as never[] } : undefined
 
@@ -1247,7 +1309,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         timestamp: stamp,
         title: (userSaid || answer).slice(0, 40),
         chars: userSaid.length + answer.length,
-        summary: `${userSaid}\n${answer}`.trim().slice(0, 200),
+        summary: `${userSaid}\n${answer}`.trim().slice(0, ARCHIVE_SUMMARY_CHARS),
       }], sessionFile)
     }
 
@@ -1715,6 +1777,14 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       .find(text => text !== '') ?? ''
     const cueText = cue === undefined ? '' : cue.text
     const recallCue = [lastUserForRecall, cueText].filter(text => text.trim() !== '').join('\n')
+    const currentAnswer = [...contextMessages].reverse()
+      .flatMap(message => (message as { role?: string }).role === 'assistant'
+        ? [(message as { content?: unknown }).content]
+        : [])
+      .map(content => extractText(content, ''))
+      .find(text => text !== '') ?? ''
+    const lastContextRole = (contextMessages.at(-1) as { role?: string } | undefined)?.role
+    const answeredThisStep = event.outcome === 'done' && lastContextRole === 'assistant' && currentAnswer !== ''
     // 冻结时 `canInject` 直接为假：本步不召回、不调旁路、不注入（省一次调用也是顺带的）。
     // 锚点 / 计划 / 剔除不在这条判断里——它们在 context 钩子里已经生效（见那里的注释）。
     // 思考太短时，仍用用户原话去找。用户原话和思考都空，这一轮才不召回。
@@ -1835,21 +1905,17 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         })
         if (debug) process.stderr.write(`[as] plan: 立计划「${plan.goal}」${plan.steps.length} 步\n`)
       }
-      const notices: string[] = []
-      for (const intent of bypassResult.intents) {
+      const allowIntents = forced || asksMemoryAction(`${lastUserText}\n${cueText}`)
+      const intents = allowIntents ? bypassResult.intents : []
+      for (const intent of intents) {
         if (intent.kind === 'link_name' || intent.kind === 'unlink_name') {
           const left = store.findByName(intent.name ?? '')
           const right = store.findByName(intent.name2 ?? '')
-          if (left.length !== 1 || right.length !== 1) {
-            notices.push('这两件事我对不准，请再说具体一点。')
-            continue
-          }
+          if (left.length !== 1 || right.length !== 1) continue
           if (intent.kind === 'link_name') {
             asRelation.addLink(left[0].id, right[0].id)
-            notices.push('已经把这两件事联系起来。')
           } else {
             asRelation.removeLink(left[0].id, right[0].id)
-            notices.push('已经取消这两件事的联系。')
           }
           audit.push({ type: 'custom', customType: 'as/intent', data: { kind: intent.kind, id: left[0].id } })
           continue
@@ -1858,7 +1924,6 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         if (picked === undefined) continue
         if (intent.kind === 'forget') {
           asSuppress.suppress(picked.id)
-          notices.push('以后不会再主动提起这件事。')
         } else if (intent.kind === 'revise' && intent.text !== undefined && intent.text.trim().length >= 4) {
           const replacement = writeMemory(state.sessionFile, intent.text, {
             origin: 'human',
@@ -1866,7 +1931,6 @@ export default function authenticSelf(pi: ExtensionAPI): void {
             reason: 'revise',
           })
           if (replacement !== undefined) asSupersede.supersede(picked.id, replacement)
-          notices.push('已经改成新的说法，旧的还留着可查。')
         } else if (intent.kind === 'remind') {
           if (!slots.some(slot => slot.entry.id === picked.id)) {
             slots = [...slots, { entry: picked, index: slots.length + 1, text: picked.text }]
@@ -1875,32 +1939,23 @@ export default function authenticSelf(pi: ExtensionAPI): void {
           const resolved = resolveRemindAt(intent.when ?? '')
           if (resolved !== undefined) {
             asMemory.addRemind({ entryId: picked.id, kind: 'at', dueAt: resolved.dueAt, say: intent.when ?? '' })
-            notices.push(`记下了，到${resolved.label}再提起。`)
-          } else {
-            notices.push('这个时间我没听清，可以说得更具体一点。')
           }
         } else if (intent.kind === 'remind_when') {
           const cue = (intent.cue ?? '').trim()
           if (cue.replace(/\s+/gu, '').length >= REMIND_CUE_MIN) {
             asMemory.addRemind({ entryId: picked.id, kind: 'when', cue, say: cue })
-            notices.push(`记下了，再遇到「${cue}」时提起。`)
-          } else {
-            notices.push('要等到哪件事出现，我没听清。')
           }
         } else if (intent.kind === 'link' || intent.kind === 'unlink') {
           const second = intent.index2 === undefined ? undefined : deal[intent.index2 - 1]
           if (second === undefined) continue
           if (intent.kind === 'link') {
             asRelation.addLink(picked.id, second.id)
-            notices.push('已经把这两件事联系起来。')
           } else {
             asRelation.removeLink(picked.id, second.id)
-            notices.push('已经取消这两件事的联系。')
           }
         }
         audit.push({ type: 'custom', customType: 'as/intent', data: { kind: intent.kind, id: picked.id } })
       }
-      if (notices.length > 0) state.memoryNotice = [...new Set(notices)].join('\n')
       const change = parseChange(bypassResult.raw)
       if (change.index !== undefined && change.newText !== undefined) {
         const admitted = admitChangeReflection(extractChangeReflection(`${lastUserText}\n${cueText}`))
@@ -2088,6 +2143,26 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       })
     }
 
+    // 这一步已经给出正式回答时，不再把记忆塞回去续步。回答前的 context 已经注入过。
+    if (answeredThisStep && finalPicked.length > 0) {
+      audit.push({
+        type: 'custom',
+        customType: 'as/inject_skip',
+        data: { count: finalPicked.length, reason: 'already-answered' },
+      })
+      finalPicked = []
+    } else if (currentAnswer !== '') {
+      const before = finalPicked.length
+      finalPicked = finalPicked.filter(entry => !alreadyCoveredByAnswer(entry.text, currentAnswer))
+      if (finalPicked.length !== before) {
+        audit.push({
+          type: 'custom',
+          customType: 'as/inject_skip',
+          data: { count: before - finalPicked.length, reason: 'already-answered' },
+        })
+      }
+    }
+
     // 注入前二次扫描（记录 37）：写侧脱敏只管"以后写入的"，**旧条目库里仍是明文**。
     // 这里在**递出去之前**再扫一遍并净化——不改库（改历史 = 篡改"当时写下的事实"），
     // 但保证模型这次拿到的那一份是干净的。
@@ -2130,15 +2205,6 @@ export default function authenticSelf(pi: ExtensionAPI): void {
         content: '计划已经写下。先按计划推进，再继续作答。',
         display: false,
       })
-    }
-    if (state.memoryNotice !== '') {
-      extraMessages.push({
-        type: 'custom_message',
-        customType: 'as/intent',
-        content: state.memoryNotice,
-        display: false,
-      })
-      state.memoryNotice = ''
     }
     if (state.changeNotice !== '') {
       extraMessages.push({

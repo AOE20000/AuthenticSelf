@@ -230,6 +230,21 @@ try {
         await h.emit('session_start', {}, ctx)
         await h.emit('message_end', { message: { role: 'user', content: '这个项目托管在哪里' } }, ctx)
         await h.emit('agent_start', {}, ctx)
+        const answered = await h.emit('agent_before_settle', {
+          outcome: 'done',
+          context: {
+            contextMessages: [
+              { role: 'user', content: '这个项目托管在哪里' },
+              { role: 'assistant', content: [{ type: 'text', text: '这个项目托管在 GitHub。' }] },
+            ],
+          },
+        }, ctx)
+        check('2a0 已经给出正式回答后不再续步注入记忆',
+          answered?.continue !== true
+          && !answered?.entries?.some(e => e.customType === 'as/memory' && e.content),
+          JSON.stringify(answered?.entries?.map(e => e.customType)))
+
+        await h.emit('agent_start', {}, ctx)
         await h.emit('message_end', {
           message: { role: 'assistant', content: [{ type: 'text', text: '让我回忆一下这个项目托管在哪个 GitHub 仓库里' }] },
         }, ctx)

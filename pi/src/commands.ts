@@ -6,7 +6,7 @@
 
 import { existsSync } from 'node:fs'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { grainOf, readExcerpt, renderArchiveView, renderNoteSearch } from './archive'
+import { ARCHIVE_EXCERPT_CHARS, TIME_KEY_HELP, grainOf, localStamp, readExcerpt, renderArchiveView, renderNoteSearch } from './archive'
 import { countByOrigin, filterByOrigin, formatOriginBreakdown, formatPendingLine } from './pending'
 import { defaultDbPath, listProfiles, normalizeProfileName, profileDbPath } from './profile'
 import { scrubSecrets } from './redact'
@@ -462,7 +462,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
       ? `链完整（${check.count} 条）`
       : `⚠️ 链断裂于第 ${check.brokenAt ?? '?'} 条：${check.reason ?? '未知原因'}`
     const rows = store.recentAudit(12).map(row => {
-      const when = new Date(row.at).toISOString().slice(5, 16).replace('T', ' ')
+      const when = localStamp(row.at).slice(5)
       return `${String(row.seq).padStart(4)} ${when} ${row.kind.padEnd(20)} ${row.data.slice(0, 60)}`
     })
     notify(ctx, [`审计链：${health}`, ...rows].join('\n'), check.ok ? 'info' : 'warn')
@@ -471,13 +471,18 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
   async function showArchive(args: string, ctx: unknown): Promise<void> {
     const key = args.trim()
     const refs = store.archiveRefs()
-    if (key !== '' && grainOf(key).grain === 'all') {
+    const parsed = grainOf(key)
+    if (parsed.grain === 'invalid') {
+      if (/^\d/u.test(key)) {
+        notify(ctx, `${TIME_KEY_HELP}收到的是「${key}」。`, 'warn')
+        return
+      }
       const counts = new Map<string, number>()
       for (const ref of refs) counts.set(ref.sessionFile, (counts.get(ref.sessionFile) ?? 0) + 1)
       notify(ctx, renderNoteSearch(store.listNotes(), key, counts), 'info')
       return
     }
-    notify(ctx, await renderArchiveView(refs, key, ref => readExcerpt(ref.sessionFile, ref.turnTs, 400)), 'info')
+    notify(ctx, await renderArchiveView(refs, key, ref => readExcerpt(ref.sessionFile, ref.turnTs, ARCHIVE_EXCERPT_CHARS)), 'info')
   }
 
   async function handleNote(args: string, ctx: unknown): Promise<void> {

@@ -340,8 +340,9 @@ export function applyCompression(
  * - `anchor`：锚点块（L0 指纹 + L1/L2 条目）
  * - `plan`：计划块（目标 / 步骤 / 开放问题）
  * - `redaction`：被剔除过的消息（发送视图里换掉了敏感片段的那些）
+ * - `memory`：本轮注入的长期记忆块
  */
-export type ProtectedZone = 'anchor' | 'plan' | 'redaction'
+export type ProtectedZone = 'anchor' | 'plan' | 'redaction' | 'memory'
 
 /**
  * 内部标记的键名。

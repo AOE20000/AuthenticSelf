@@ -85,6 +85,25 @@ export function alreadyInContext(text: string, normalizedContext: string): boole
   return normalizedContext.includes(normalized.slice(0, MATCH_PREFIX))
 }
 
+/**
+ * 刚才的回答是否已经覆盖这条记忆。
+ * 前缀没命中时，再用滑动窗口看重叠，避免换了说法就把同一结论再注入一次。
+ */
+export function alreadyCoveredByAnswer(text: string, answer: string): boolean {
+  const fold = (value: string): string => normalizeForMatch(value).replace(/[，。．、；：！？,.!?;:'"“”‘’（）()【】\[\]\/]/gu, '')
+  const memory = fold(text)
+  const said = fold(answer)
+  if (memory.length < MATCH_MIN_CHARS || said.length < MATCH_MIN_CHARS) return false
+  if (said.includes(memory.slice(0, MATCH_PREFIX))) return true
+  let hits = 0
+  let total = 0
+  for (let index = 0; index + MATCH_PREFIX <= memory.length; index += 6) {
+    total += 1
+    if (said.includes(memory.slice(index, index + MATCH_PREFIX))) hits += 1
+  }
+  return total > 0 && hits / total >= 0.4
+}
+
 /** 把时间戳渲染成日期标签。 */
 export function dateLabel(ms: number): string {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString().slice(0, 10) : '时间未知'
@@ -159,8 +178,8 @@ export function render(entries: readonly InjectItem[], round: number): string {
     return `[${mark}｜${periodLabel(entry)}｜来源:${entry.origin}｜置信:${trust}] ${text}`
   })
   const instruction = round === 1
-    ? '若它补充或修正了你刚才的回答，用一两句话说明修正即可；若与当前任务无关，直接忽略，不要复述或评论这些记忆本身。'
-    : '这些是对同一问题的追加补充。请把它们并入你已有的回答，必要时重述完整结论；不要把这些记忆当成新的提问。'
+    ? '这些内容只供你回答时使用。若刚才的回答需要据此改正，直接给出改正后的回答；若已经够用，不要再写一段回复，也不要复述或评论这些内容。'
+    : '这些是同一问题的补充。只在需要时改正回答；不要把它们当成新的提问，也不要单独复述。'
   // 只有真的混进了旧值才加这句——否则每一轮注入都白付这几十个字
   const timeline = entries.some(entry => entry.state !== undefined && entry.state !== 'active')
     ? '\n标了「旧值／已并入／已抑制」的是**历史状态**：说明演化时可以用它，但不要当成当前事实。'

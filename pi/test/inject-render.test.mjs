@@ -8,7 +8,7 @@
 //
 // 这一组的第一条断言是"现值行一字不变"——因为它才是绝大多数行。
 
-const { render } = await import('../src/inject.ts')
+const { alreadyCoveredByAnswer, render } = await import('../src/inject.ts')
 const { dateLabel } = await import('../src/inject.ts')
 
 const results = []
@@ -92,9 +92,19 @@ const T2 = Date.UTC(2026, 10, 18, 2, 0, 0)
 // ── 7. 第 2 轮的措辞没被破坏 ───────────────────────────────────────────────
 {
   const round2 = render([{ text: 'a', origin: 'user', confidence: 0.9, tStart: T1 }], 2)
-  check('7a 第 2 轮仍用「并入原答案」措辞', round2.includes('并入你已有的回答'), round2.split('\n')[1])
-  check('7b 第 1 轮不用那句话', render([{ text: 'a', origin: 'user', confidence: 0.9, tStart: T1 }], 1)
-    .includes('并入你已有的回答') === false)
+  check('7a 第 2 轮要求只在需要时改正，不要单独复述',
+    round2.includes('只在需要时改正回答') && round2.includes('不要单独复述'), round2.split('\n')[1])
+  check('7b 第 1 轮要求已经够用就不要再写一段回复',
+    render([{ text: 'a', origin: 'user', confidence: 0.9, tStart: T1 }], 1)
+      .includes('不要再写一段回复'))
+}
+
+{
+  const answer = '已核对 S3，全部测试已完成并收尾。四个会话合计确认 4 个问题均未修复。'
+  check('7c 回答已经覆盖的结论视为已说过',
+    alreadyCoveredByAnswer('全部测试已完成并收尾，四个会话合计确认 4 个问题均未修复。', answer))
+  check('7d 回答没说过的事实不算覆盖',
+    alreadyCoveredByAnswer('用户下周三去杭州参加蓝鲸发布会', answer) === false)
 }
 
 // ── 8. 集成：`recall` 出来的真实条目能不能把 state 带进渲染 ─────────────────

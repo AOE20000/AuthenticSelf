@@ -53,12 +53,19 @@ function check(name, ok, detail = '') {
     async () => 'x',
   )
   check('2  顶层分组仍按年给桶', years.includes('2026：') && years.includes('段'), years.split('\n')[0])
+
+  const badKey = await arc.renderArchiveView(refs, '2026-12-25 19', async () => '')
+  check('2  非法时间键明确报错，不退回列年份',
+    badKey.includes('时间格式不对') && !badKey.includes('所有归档'), badKey)
+  check('2  空格小时键被判为 invalid', arc.grainOf('2026-12-25 19').grain === 'invalid')
 }
 
 // ── 3. readExcerpt 的两种失败 ─────────────────────────────────────────────
 {
-  const gone = await arc.readExcerpt(`${import.meta.dirname}/no-such-session.jsonl`, Date.now())
+  const missing = `${import.meta.dirname}/no-such-session.jsonl`
+  const gone = await arc.readExcerpt(missing, Date.now())
   check('3  文件读不到 → source-gone', gone.includes('会话文件读不到'), gone.slice(0, 40))
+  check('3  source-gone 保留完整路径', gone.includes(missing), gone)
 
   const file = `${import.meta.dirname}/tmp-excerpt.jsonl`
   const log = [
@@ -71,9 +78,40 @@ function check(name, ok, detail = '') {
     check('3  正常取到片段', hit.includes('第一轮的问题') && hit.includes('第一轮的回答'), hit.slice(0, 30))
     const miss = await arc.readExcerpt(file, 9_000_000)
     check('3  时间点不存在 → range-empty', miss.includes('正文已经找不到了'), miss.slice(0, 40))
+    check('3  range-empty 用本地时间', miss.includes(arc.localStamp(9_000_000)), miss.slice(0, 80))
   } finally {
     rmSync(file, { force: true })
   }
+
+  const longFile = `${import.meta.dirname}/tmp-excerpt-long.jsonl`
+  const longAnswer = `${'前文。'.repeat(80)}后文关键词星尘-9471`
+  writeFileSync(longFile, [
+    { message: { role: 'user', timestamp: 2_000_000, content: '请记下测试词' } },
+    { message: { role: 'assistant', timestamp: 2_000_100, content: longAnswer } },
+  ].map(item => JSON.stringify(item)).join('\n') + '\n', 'utf-8')
+  try {
+    const excerpt = await arc.readExcerpt(longFile, 2_000_000, 120)
+    check('3  超长片段保留后文关键词', excerpt.includes('星尘-9471') && excerpt.includes('中间省略'), excerpt)
+  } finally {
+    rmSync(longFile, { force: true })
+  }
+}
+
+{
+  const { Store } = await import('../src/store.ts')
+  const s = new Store(':memory:', { strict: false })
+  const first = s.addNote('sess-note', '星尘测试-9471 蓝鲸发布会')
+  const again = s.addNote('sess-note', '星尘测试-9471 蓝鲸发布会')
+  const other = s.addNote('sess-other', '星尘测试-9471 蓝鲸发布会')
+  check('4  同会话同文备注不重复写入', first !== undefined && again === first && s.listNotes('星尘').length === 2)
+  check('4  不同会话仍可各写一条', other !== undefined && other !== first)
+  const rendered = arc.renderNoteSearch(s.listNotes('星尘'), '星尘', new Map())
+  check('4  备注检索带本地时分秒', /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/u.test(rendered), rendered)
+  check('4  相同备注合并成一条，并列出各次时间',
+    (rendered.match(/星尘测试-9471 蓝鲸发布会/gu) ?? []).length === 1
+    && (rendered.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/gu) ?? []).length === 2,
+    rendered)
+  s.close()
 }
 
 const failed = results.filter(item => !item.ok)

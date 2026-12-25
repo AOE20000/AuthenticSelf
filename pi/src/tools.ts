@@ -12,10 +12,11 @@ import { approveInputText, changePromptAndRules } from './tools-helpers'
 import type { Store, StoreScope } from './store'
 import type { PhaseGate } from './phase'
 import { summarize } from './compress'
-import { grainOf, readExcerpt, renderArchiveView, unrecoverable } from './archive'
+import { ARCHIVE_EXCERPT_CHARS, ARCHIVE_SUMMARY_CHARS, TIME_KEY_HELP, grainOf, localStamp, readExcerpt, renderArchiveView, unrecoverable } from './archive'
 
 export interface ToolsDeps {
   store: Store
+  refreshArchiveSummary: (sessionFile: string, turnTs: number, summary: string) => boolean
   gate: PhaseGate
   asSuppress: StoreScope<'memory.suppress'>
   asSupersede: StoreScope<'memory.supersede'>
@@ -44,7 +45,7 @@ export interface ToolsDeps {
 
 export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
   const {
-    store, gate, asSuppress, asSupersede, asRelation, asMemory, asAnchor,
+    store, refreshArchiveSummary, gate, asSuppress, asSupersede, asRelation, asMemory, asAnchor,
     writeMemory, numEnv, cooldownTurns, linkBudget, debug, state,
   } = deps
 
@@ -325,9 +326,15 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
             details: {},
           }
         }
-        const lines = hits.slice(0, 5).map(note => {
-          const when = new Date(note.created).toISOString().slice(0, 10)
-          return `- ${when} ${note.text}`
+        const groups = new Map<string, typeof hits>()
+        for (const note of hits) {
+          const bucket = groups.get(note.text)
+          if (bucket === undefined) groups.set(note.text, [note])
+          else bucket.push(note)
+        }
+        const lines = [...groups.entries()].slice(0, 5).map(([text, items]) => {
+          const times = items.map(note => localStamp(note.created, 'second')).join('、')
+          return `- ${text}\n  ${times}`
         })
         return {
           content: [{
@@ -360,6 +367,16 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
           }
         }
         state.archiveQueries += 1
+        for (const pointer of store.shortArchivePointers(ARCHIVE_SUMMARY_CHARS)) {
+          if (pointer.chars <= pointer.summary.length) continue
+          const excerpt = await readExcerpt(pointer.sessionFile, pointer.turnTs, ARCHIVE_SUMMARY_CHARS)
+          if (excerpt.startsWith('【取不回来】') || excerpt.length <= pointer.summary.length) continue
+          refreshArchiveSummary(
+            pointer.sessionFile,
+            pointer.turnTs,
+            excerpt.replace(/\n?…（截断，中间省略）$/u, '').slice(0, ARCHIVE_SUMMARY_CHARS),
+          )
+        }
         const hits = store.searchArchive(params.q, 3)
         if (hits.length === 0) {
           if (refs.length === 0) {
@@ -377,8 +394,8 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
           }
         }
         const lines = hits.map(hit => {
-          const when = new Date(hit.turnTs).toISOString().slice(0, 16).replace('T', ' ')
-          return `[${when}] ${hit.title}\n  ${hit.summary.slice(0, 300)}`
+          const when = localStamp(hit.turnTs)
+          return `[${when}] ${hit.title}\n  ${hit.summary.slice(0, 400)}`
         })
         return {
           content: [{
@@ -389,10 +406,14 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
         }
       }
 
+      const key = params.key ?? ''
+      if (key.trim() !== '' && grainOf(key).grain === 'invalid') {
+        return { content: [{ type: 'text' as const, text: `${TIME_KEY_HELP}收到的是「${key.trim()}」。` }], details: {} }
+      }
       const text = await renderArchiveView(
         refs,
-        params.key ?? '',
-        ref => readExcerpt(ref.sessionFile, ref.turnTs, 400),
+        key,
+        ref => readExcerpt(ref.sessionFile, ref.turnTs, ARCHIVE_EXCERPT_CHARS),
       )
       return { content: [{ type: 'text' as const, text }], details: {} }
     },
