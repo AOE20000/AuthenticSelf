@@ -195,29 +195,29 @@ function seed(store) {
   const s = new Store(':memory:', { strict: false })
   s.ensureTag('记忆/用户')
   s.ensureTag('记忆/用户/城市')
-  const v1 = s.add('用户住在上海静安区', { origin: 'user', tagPath: '记忆/用户/城市' })
+  const v1 = s.add('用户在城东办公', { origin: 'user', tagPath: '记忆/用户/城市' })
   s.addInSlot('用户搬到杭州滨江', { origin: 'user', tagPath: '记忆/用户/城市' })
 
-  const off = s.recall('静安区 滨江', 10)
+  const off = s.recall('城东 滨江', 10)
   check('9a 默认仍是同槽只出现值（旧口径不变）', off.length === 1, `n=${off.length}`)
   check('9b 默认出的是现值', off[0]?.id !== v1.id)
 
-  const on = s.recall('静安区 滨江', 10, new Set(), { history: true })
+  const on = s.recall('城东 滨江', 10, new Set(), { history: true })
   check('9c 开 history 后新旧同时出现', on.length === 2, `n=${on.length}`)
   check('9d 旧值带 superseded 状态（渲染据此标「旧值」）',
     on.some(item => item.id === v1.id && item.state === 'superseded'))
   check('9e 旧值带 t_end（渲染据此给区间）',
     on.find(item => item.id === v1.id)?.tEnd > 0)
 
-  const latestOnly = s.recall('静安区 滨江', 10, new Set(), { history: true, latestOnly: true })
+  const latestOnly = s.recall('城东 滨江', 10, new Set(), { history: true, latestOnly: true })
   check('9f latestOnly 时不带历史（两个开关冲突时以"只要现值"为准）',
     latestOnly.every(item => item.state === 'active'), `n=${latestOnly.length}`)
 
   // 现值没入围时不带旧值：旧值没有解释对象，带上去只会让模型困惑。
   // （注意：如果 cue 只命中旧值，那条旧值本身仍会作为"该槽的唯一代表"被返回——
   //   那是既有行为（记录 30 §2.5），不是 history 造成的。这里断言的是"不额外带"。）
-  const withoutHistory = s.recall('静安区', 10)
-  const withHistory = s.recall('静安区', 10, new Set(), { history: true })
+  const withoutHistory = s.recall('城东', 10)
+  const withHistory = s.recall('城东', 10, new Set(), { history: true })
   check('9g 同槽现值没入围时，history 不额外带旧值',
     withHistory.length === withoutHistory.length, `with=${withHistory.length} without=${withoutHistory.length}`)
   s.close()

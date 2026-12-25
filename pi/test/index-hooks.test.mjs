@@ -320,14 +320,14 @@ try {
         h.notifications.some(n => n.msg.includes('AS_PROFILE=work') && n.msg.includes('不在运行中热切')))
 
       // /as-tree + /as-mount 命令
-      await h.commands.get('as-tree').handler('create 碧蓝', ctx)
-      await h.commands.get('as-mount').handler('attach 记忆 碧蓝 readonly', ctx)
+      await h.commands.get('as-tree').handler('create 示例', ctx)
+      await h.commands.get('as-mount').handler('attach 记忆 示例 readonly', ctx)
       h.notifications.length = 0
       await h.commands.get('as-tree').handler('', ctx)
       await h.commands.get('as-mount').handler('', ctx)
       const treeText = h.notifications.map(n => n.msg).join('\n')
       check('3e /as-tree 与 /as-mount 完成建树、只读挂载与列表回显',
-        treeText.includes('碧蓝') && treeText.includes('可达') && treeText.includes('[只读]'),
+        treeText.includes('示例') && treeText.includes('可达') && treeText.includes('[只读]'),
         treeText)
 
       // 取回种子条目 id 并测试 /as-facet add / list

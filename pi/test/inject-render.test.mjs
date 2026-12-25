@@ -106,18 +106,18 @@ const T2 = Date.UTC(2026, 10, 18, 2, 0, 0)
   const s = new Store(':memory:', { strict: false })
   s.ensureTag('记忆/用户')
   s.ensureTag('记忆/用户/城市')
-  const old = s.add('用户住在上海静安区', { origin: 'user', tagPath: '记忆/用户/城市' })
+  const old = s.add('用户在城东办公', { origin: 'user', tagPath: '记忆/用户/城市' })
   const { superseded } = s.addInSlot('用户搬到了杭州滨江', { origin: 'user', tagPath: '记忆/用户/城市' })
   // 把旧条目的起点改早一天：否则两条同一天形成、同一天失效，
   // 渲染会（正确地）只给一个日期，就测不到"区间"了。
   s.db.prepare('UPDATE memory_entry SET t_start = ? WHERE id = ?').run(T1, old.id)
   check('8a 集成前置：同槽写入确实取代了旧值', superseded !== undefined && superseded.id === old.id)
 
-  const picked = s.recall('静安区 滨江', 10, new Set(), { history: true })
+  const picked = s.recall('城东 滨江', 10, new Set(), { history: true })
   check('8b 默认召回同时拿到新旧两条', picked.length === 2, `picked=${picked.length}`)
 
   const text = render(picked, 1)
-  const oldLine = text.split('\n').find(line => line.includes('静安区')) ?? ''
+  const oldLine = text.split('\n').find(line => line.includes('城东')) ?? ''
   const newLine = text.split('\n').find(line => line.includes('滨江')) ?? ''
 
   check('8c 旧值那一行真的带了「旧值」标记', oldLine.includes('记忆·旧值'), oldLine)

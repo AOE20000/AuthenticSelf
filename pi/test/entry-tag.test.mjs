@@ -54,11 +54,11 @@ function mkTag(store, path) {
 // 现在没有任何写入路径会产生附加标签，但表本身必须能装下——这是 P-e 的前提。
 {
   const s = new Store(':memory:', { strict: false })
-  const main = mkTag(s, '记忆/世界/势力/黑市势力')
-  const economy = mkTag(s, '记忆/世界/经济制度')
-  const api = mkTag(s, '记忆/世界/机制/预言API')
+  const main = mkTag(s, '记忆/工作/协作/跨组事项')
+  const economy = mkTag(s, '记忆/工作/预算规则')
+  const api = mkTag(s, '记忆/工作/机制/接口约定')
 
-  const entry = s.add('用过期预言当货币的地下黑市', { origin: 'user', tagPath: '记忆/世界/势力/黑市势力' })
+  const entry = s.add('同时涉及预算规则和接口约定的跨组事项', { origin: 'user', tagPath: '记忆/工作/协作/跨组事项' })
   const insert = s.db.prepare('INSERT OR IGNORE INTO entry_tag (entry_id, tag_id, created) VALUES (?, ?, ?)')
   insert.run(entry.id, economy, Date.now())
   insert.run(entry.id, api, Date.now())
