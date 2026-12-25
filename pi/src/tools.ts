@@ -20,6 +20,7 @@ export interface ToolsDeps {
   asSuppress: StoreScope<'memory.suppress'>
   asSupersede: StoreScope<'memory.supersede'>
   asRelation: StoreScope<'relation.write'>
+  asMemory: StoreScope<'memory.write'>
   asAnchor: StoreScope<'anchor.write'>
   writeMemory: (
     sessionFile: string,
@@ -36,12 +37,13 @@ export interface ToolsDeps {
     archiveQueries: number
     archiveQueriesTurn: number
     pendingAudit: unknown[]
+    reanchor: boolean
   }
 }
 
 export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
   const {
-    store, gate, asSuppress, asSupersede, asRelation, asAnchor,
+    store, gate, asSuppress, asSupersede, asRelation, asMemory, asAnchor,
     writeMemory, numEnv, cooldownTurns, linkBudget, debug, state,
   } = deps
 
@@ -59,7 +61,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
 
     const listed = candidates.map((entry, index) => `#${index + 1} ${entry.text}`).join('\n')
     const budget = AbortSignal.timeout(numEnv('AS_INTENT_TIMEOUT', 12000, { min: 100, int: true }))
-    const { INTENT_RULES, parseIntent } = changePromptAndRules()
+    const { INTENT_RULES, parseIntent, resolveRemindAt, REMIND_CUE_MIN } = changePromptAndRules()
     const text = await summarize(
       [`【请求】${say}`, target === undefined ? '' : `【指向】${target}`, '', '【候选记忆】', listed].join('\n'),
       INTENT_RULES,
@@ -68,6 +70,36 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
     if (text === undefined) return '解析服务不可用，没有做任何改动。'
 
     const intent = parseIntent(text)
+    if (intent.kind === 'link_name' || intent.kind === 'unlink_name') {
+      const left = store.findByName(intent.name ?? '')
+      const right = store.findByName(intent.name2 ?? '')
+      if (left.length !== 1 || right.length !== 1) {
+        const hint = [...left, ...right].slice(0, 4).map(entry => entry.text).join('；')
+        return hint === ''
+          ? '这两个名字我对不上号，没有做任何改动。请再说具体一点。'
+          : `这两个名字我对不准。沾边的有：${hint}。请再说具体一点。`
+      }
+      if (intent.kind === 'link_name') {
+        const outcome = asRelation.addLink(left[0].id, right[0].id)
+          ? `已关联：${left[0].text}／${right[0].text}`
+          : '这两条没连上（可能指向同一条或已不存在）。'
+        state.pendingAudit.push({
+          type: 'custom',
+          customType: 'as/intent',
+          data: { kind: intent.kind, id: left[0].id, say: say.slice(0, 80) },
+        })
+        return outcome
+      }
+      const outcome = asRelation.removeLink(left[0].id, right[0].id)
+        ? `已解除：${left[0].text}／${right[0].text}`
+        : '这两条本来就没有关联。'
+      state.pendingAudit.push({
+        type: 'custom',
+        customType: 'as/intent',
+        data: { kind: intent.kind, id: left[0].id, say: say.slice(0, 80) },
+      })
+      return outcome
+    }
     const picked = intent.index === undefined ? undefined : candidates[intent.index - 1]
     if (intent.kind === 'none' || picked === undefined) {
       return '没能在候选里对上号，没有做任何改动。这个工具只处理"忘掉 / 改写已有条目 / 建立关联"，'
@@ -93,6 +125,32 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
       }
     } else if (intent.kind === 'remind') {
       outcome = `调出来了：${picked.text}`
+    } else if (intent.kind === 'remind_at') {
+      const resolved = resolveRemindAt(intent.when ?? '')
+      if (resolved === undefined) {
+        return '这个时间我没听清。可以说得更具体一点，比如明天、下周一、或一个日期。没有记下预约。'
+      }
+      const remindId = asMemory.addRemind({
+        entryId: picked.id,
+        kind: 'at',
+        dueAt: resolved.dueAt,
+        say,
+      })
+      if (remindId === undefined) return '这条预约没能记下，没有做任何改动。'
+      outcome = `记下了，到${resolved.label}再提起：${picked.text}`
+    } else if (intent.kind === 'remind_when') {
+      const cue = (intent.cue ?? '').trim()
+      if (cue.replace(/\s+/gu, '').length < REMIND_CUE_MIN) {
+        return '要等到哪件事出现，我没听清。请再说具体一点。没有记下预约。'
+      }
+      const remindId = asMemory.addRemind({
+        entryId: picked.id,
+        kind: 'when',
+        cue,
+        say,
+      })
+      if (remindId === undefined) return '这条预约没能记下，没有做任何改动。'
+      outcome = `记下了，再遇到「${cue}」时提起：${picked.text}`
     } else {
       const second = intent.index2 === undefined ? undefined : candidates[intent.index2 - 1]
       if (second === undefined) {
@@ -113,22 +171,40 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
     state.pendingAudit.push({
       type: 'custom',
       customType: 'as/intent',
-      data: { kind: intent.kind, id: picked.id, say: say.slice(0, 80) },
+      data: {
+        kind: intent.kind,
+        id: picked.id,
+        say: say.slice(0, 80),
+        when: intent.when ?? '',
+        cue: intent.cue ?? '',
+      },
     })
     if (debug) process.stderr.write(`[as] intent: ${intent.kind} ${picked.id}\n`)
     return outcome
   }
 
-  async function handleChangeIntent(say: string, reason: string): Promise<string> {
-    if (reason.trim().length < 10) return '申请不受理：理由太短。写清楚"为什么现在要改、不改会怎样"。'
+  async function handleChangeIntent(
+    say: string,
+    reflectionInput: { why?: string; ifnot?: string; conseq?: string },
+  ): Promise<string> {
+    const { CHANGE_RULES, admitChangeReflection, parseChange } = changePromptAndRules()
+    const admitted = admitChangeReflection(reflectionInput)
+    if (!admitted.ok) return admitted.message
     const anchors = store.listAnchors()
-    if (anchors.length === 0) return '还没有任何 L1/L2 锚点，没有可改的东西。'
+    if (anchors.length === 0) return '还没有可以改的长期设定。'
 
     const listed = anchors.map((anchor, index) => `#${index + 1} [${anchor.level}] ${anchor.text}`).join('\n')
     const budget = AbortSignal.timeout(numEnv('AS_INTENT_TIMEOUT', 12000, { min: 100, int: true }))
-    const { CHANGE_RULES, parseChange } = changePromptAndRules()
     const text = await summarize(
-      [`【想改什么】${say}`, `【为什么】${reason}`, '', '【候选锚点】', listed].join('\n'),
+      [
+        `【想改什么】${say}`,
+        `【为什么现在改】${admitted.reflection.WHY}`,
+        `【不改会怎样】${admitted.reflection.IFNOT}`,
+        `【会导致什么】${admitted.reflection.CONSEQ}`,
+        '',
+        '【候选锚点】',
+        listed,
+      ].join('\n'),
       CHANGE_RULES,
       budget,
     )
@@ -144,24 +220,29 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
       kind: 'revise',
       anchorId: target.id,
       newText: intent.newText,
-      reason,
-      reflection: intent.reflection,
+      reason: admitted.reason,
+      reflection: admitted.reflection,
       normalized: intent.normalized,
     })
     if (id === undefined) return '这条改动没能记下（新文本为空或超过 120 字）。'
 
+    const recentChanges = store.recentChangeCount(30 * 60_000)
     const { prompt: approverPrompt, parseVerdict, input: judgeInput } = approveInputText({
       say,
-      reflection: intent.reflection ?? {},
+      reflection: admitted.reflection,
       oldText: target.text,
       newText: intent.newText,
       history: store.listChanges().filter(item => item.status === 'applied'),
     })
     const judgeBudget = AbortSignal.timeout(numEnv('AS_APPROVER_TIMEOUT', 15000, { min: 100, int: true }))
     const judged = await summarize(judgeInput, approverPrompt, judgeBudget)
-    const verdict = judged === undefined
+    let verdict = judged === undefined
       ? { verdict: 'clarify' as const, reason: '审批者不可用' }
       : parseVerdict(judged)
+    // 短时间内多次提出身份修改：升级审批，不自动通过
+    if (recentChanges >= 2 && verdict.verdict === 'approve') {
+      verdict = { verdict: 'clarify', reason: '短时间内多次提出身份修改，先停住再核对' }
+    }
 
     const cooldown = verdict.risk === 'major'
       ? numEnv('AS_CHANGE_COOLDOWN_MIN', 10, { min: 0 }) * 60_000
@@ -185,8 +266,16 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
       },
     })
 
-    if (verdict.verdict === 'approve') return '好，按这个设定调整了。'
-    if (verdict.verdict === 'reject') return '这条改动没有通过。'
+    if (verdict.verdict === 'approve') {
+      const waiting = (verdict.risk === 'major' && numEnv('AS_CHANGE_COOLDOWN_MIN', 10, { min: 0 }) > 0)
+        || cooldownTurns > 0
+      return waiting ? '已经受理，到期后才会生效。' : '已经受理。'
+    }
+    if (verdict.verdict === 'reject') {
+      state.reanchor = true
+      return '这条改动没有通过。'
+    }
+    if (recentChanges >= 2) state.reanchor = true
     return '这条改动还需要更清楚的依据，先放着。'
   }
 
@@ -194,10 +283,11 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
     name: 'memory',
     label: 'memory',
     description:
-      '对长期记忆提出请求：忘记、修正、想起某条内容。用自然语言说你要什么，系统负责解析与执行。'
+      '对长期记忆提出请求：忘记、修正、现在想起，或约好以后某个时间、遇到某件事再想起。'
+      + '用自然语言说你要什么，系统负责解析与执行。'
       + '不负责新增：需要长期留下的内容由对话本身沉淀，不用调用本工具。'
       + '涉及身份或长期原则的修改请勿使用本工具。',
-    promptSnippet: 'memory — 请求忘记/修正/调出某条长期记忆',
+    promptSnippet: 'memory — 请求忘记/修正/想起某条长期记忆，也可以预约以后再想起',
     parameters: Type.Object({
       say: Type.String({ description: '自然语言描述你要对记忆做什么' }),
       target: Type.Optional(Type.String({ description: '可选：指向哪条记忆（原话片段或主题）' })),
@@ -212,14 +302,20 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
     name: 'change',
     label: 'change',
     description:
-      '申请修改自己的长期设定（L1/L2 锚点）。**只是申请**：要人批准才生效。'
-      + '一次只能改一条，必须写清理由。',
+      '申请修改自己的长期设定。先自己想清楚：为什么现在改、不改会怎样、会导致什么。'
+      + '三项都要自己写清，缺一项就不受理。一次只能改一条。这只是申请，通过审核并且到期后才会生效。',
     parameters: Type.Object({
       say: Type.String({ description: '想改成什么（自然语言）' }),
-      reason: Type.String({ description: '为什么现在要改、不改会怎样（必填，≥10 字）' }),
+      why: Type.String({ description: '为什么现在改。必须自己写清，不能空着' }),
+      ifnot: Type.String({ description: '不改会怎样。必须自己写清，不能空着' }),
+      conseq: Type.String({ description: '会导致什么。必须自己写清，不能空着' }),
     }),
-    async execute(_toolCallId: string, params: { say: string; reason: string }) {
-      const text = await handleChangeIntent(params.say, params.reason)
+    async execute(_toolCallId: string, params: { say: string; why?: string; ifnot?: string; conseq?: string }) {
+      const text = await handleChangeIntent(params.say, {
+        why: params.why,
+        ifnot: params.ifnot,
+        conseq: params.conseq,
+      })
       return { content: [{ type: 'text' as const, text }], details: {} }
     },
   })
@@ -228,15 +324,14 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
     name: 'archive',
     label: 'archive',
     description:
-      '查看被移出上下文的归档。两种查法：给 q 按内容找情景摘要（先轻后重）；'
-      + '按时间则是分阶段的：不给 key 返回"哪几年有结果"，'
-      + '给 2026 返回月份，给 2026-10 返回周，给 2026-W44 返回天，给 2026-10-26 返回时，'
-      + '给 2026-10-26T14 才给片段；命中过少时会直接给片段。',
+      '查看以前的对话。可以按备注找，可以按内容看摘要，也可以按时间一层层往下找：'
+      + '先看哪几年有，再看月、周、天、时刻。某一层结果很少时，会直接给出片段。',
     parameters: Type.Object({
-      key: Type.Optional(Type.String({ description: '时间粒度：2026 / 2026-10 / 2026-W44 / 2026-10-26 / 2026-10-26T14' })),
-      q: Type.Optional(Type.String({ description: '线索（人话）：按内容找回情景摘要，比如"缓存那次讨论"' })),
+      key: Type.Optional(Type.String({ description: '时间：年、年月、周、日，或某一小时。不给就先看哪几年有' })),
+      q: Type.Optional(Type.String({ description: '线索：按内容找回摘要，比如「缓存那次讨论」' })),
+      note: Type.Optional(Type.String({ description: '备注：只按人写下的备注查找，不搜对话正文' })),
     }),
-    async execute(_toolCallId: string, params: { key?: string; q?: string }) {
+    async execute(_toolCallId: string, params: { key?: string; q?: string; note?: string }) {
       const admission = gate.require('归档')
       if (!admission.ok) {
         return { content: [{ type: 'text' as const, text: '现在不查归档，等这一轮结束后再说。' }], details: {} }
@@ -245,8 +340,29 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
       state.pendingAudit.push({
         type: 'custom',
         customType: 'as/archive_query',
-        data: { key: params.key ?? '', q: params.q ?? '', refs: refs.length },
+        data: { key: params.key ?? '', q: params.q ?? '', note: params.note ?? '', refs: refs.length },
       })
+
+      if (params.note !== undefined && params.note.trim() !== '') {
+        const hits = store.listNotes(params.note.trim())
+        if (hits.length === 0) {
+          return {
+            content: [{ type: 'text' as const, text: `没有备注提到「${params.note.trim()}」。备注只匹配写下的注脚，不搜对话正文。` }],
+            details: {},
+          }
+        }
+        const lines = hits.slice(0, 5).map(note => {
+          const when = new Date(note.created).toISOString().slice(0, 10)
+          return `- ${when} ${note.text}`
+        })
+        return {
+          content: [{
+            type: 'text' as const,
+            text: ['这些是备注，不是对话原文：', ...lines, '', '要看原文，按时间一层层往下找。'].join('\n'),
+          }],
+          details: {},
+        }
+      }
 
       if (params.q !== undefined && params.q.trim() !== '') {
         if (state.archiveQueriesTurn !== state.userTurns) {
@@ -263,7 +379,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
           return {
             content: [{
               type: 'text' as const,
-              text: '这一轮里我已经按线索查过两次了。先按时间下钻吧：给 2026 / 2026-10 / 2026-W44 / 2026-10-26 这类粒度，'
+              text: '这一轮里我已经按线索查过两次了。先按时间往下找：年、月、周、天、时刻。'
                 + '命中过少时会直接给片段。需要的话下一轮再按线索查。',
             }],
             details: {},
@@ -281,7 +397,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
           return {
             content: [{
               type: 'text' as const,
-              text: '没找到沾边的摘要。给我更具体的线索（大概哪段时间、跟谁或哪个项目有关、说过什么词），我再查一次；也可能这段当时没留下摘要。如果你确定说过，我可以按时间下钻（给 2026 / 2026-10 / 2026-W44 / 2026-10-26 这类粒度）。',
+              text: '没找到沾边的摘要。给我更具体的线索（大概哪段时间、跟谁或哪个项目有关、说过什么词），我再查一次；也可能这段当时没留下摘要。如果你确定说过，我可以按时间往下找。',
             }],
             details: {},
           }
@@ -293,7 +409,7 @@ export function registerTools(pi: ExtensionAPI, deps: ToolsDeps): void {
         return {
           content: [{
             type: 'text' as const,
-            text: ['这是摘要，不是原话：', ...lines, '', '要某一条的原文，用时间粒度（key）下钻到那一段。'].join('\n'),
+            text: ['这是摘要，不是原话：', ...lines, '', '要某一条的原文，按时间往下找到那一段。'].join('\n'),
           }],
           details: {},
         }

@@ -51,10 +51,10 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 | [`redact.ts`](../pi/src/redact.ts) | 发送视图遮蔽与密钥脱敏 |
 | [`facet.ts`](../pi/src/facet.ts) | 事件时间解析 |
 | [`salience.ts`](../pi/src/salience.ts) | 显著性评分 |
-| [`intent.ts`](../pi/src/intent.ts) | 交涉与变更声明的解析 |
-| [`approve.ts`](../pi/src/approve.ts) | 审批者输入与裁定 |
+| [`intent.ts`](../pi/src/intent.ts) | 交涉解析；预约想起的时间与线索；大改申请的三项反思受理，以及口语标准化 |
+| [`approve.ts`](../pi/src/approve.ts) | 审批者输入与裁定。只看主 AI 自己写下的反思，不看对话原文 |
 | [`anchors.ts`](../pi/src/anchors.ts) | L0 常量与 L1/L2 渲染 |
-| [`plan.ts`](../pi/src/plan.ts) | 复杂请求预筛与计划解析 |
+| [`plan.ts`](../pi/src/plan.ts) | 复杂请求预筛与计划解析。识别不只靠步骤词；没有计划时先要求立计划 |
 | [`profile.ts`](../pi/src/profile.ts) | profile 路径与只读列举 |
 | [`pending.ts`](../pi/src/pending.ts) | 待审写入的统计与展示 |
 | [`view.ts`](../pi/src/view.ts) | 只读的上下文组成查看页 |
@@ -66,9 +66,9 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 
 | 工具 | 类型 | 作用 |
 |---|---|---|
-| `memory({ say, target? })` | 写 | 忘记、修正、想起、关联、解除。`AS_TOOL=0` 时不注册 |
-| `change({ say, reason })` | 写 | 声明要改身份或长期原则。先进入待审，批准并冷却后才生效 |
-| `archive({ q?, key? })` | 读 | `q` 查摘要；`key` 按时间下钻取原文 |
+| `memory({ say, target? })` | 写 | 忘记、修正、当场想起、预约到时或遇到某事再想起、关联、按名字关联、解除。`AS_TOOL=0` 时不注册 |
+| `change({ say, why, ifnot, conseq })` | 写 | 声明要改身份或长期原则。主 AI 自己写清为什么现在改、不改会怎样、会导致什么。缺一项不受理。旁路只标准化，不代写理由。批准并冷却后才生效 |
+| `archive({ q?, key?, note? })` | 读 | `note` 按备注查找；`q` 查摘要；`key` 按时间下钻取原文 |
 
 ---
 
@@ -83,6 +83,7 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 |  | `/as-profile [名]` | 列出已有 profile，或核对某个名字对应的库 |
 | 世界树与索引 | `/as-tree [create <名>]` | 查看各棵树和挂载情况，或新建子树 |
 |  | `/as-mount ...` | 挂载或卸载子树 |
+|  | `/as-alias ...` | 给位置起别名，或查看、去掉别名 |
 |  | `/as-facet ...` | 管理线索 / 实体 / 时间索引，或审核维护旁路提交的实体提案 |
 | 归档 | `/as-archive [参数]` | 按时间下钻；非日期参数则按备注检索 |
 |  | `/as-note [文本]` | 给当前会话写备注，或不带参数列出备注 |
@@ -140,10 +141,11 @@ Pi 的 `turn_start` / `turn_end` 按步骤触发，不是按用户轮触发。�
 
 - 记忆正文及其来源、时间、位置、是否仍有效
 - 记忆之间的联系，以及一条记忆的多个相关主题
-- 主题树和挂载关系
+- 主题树、挂载关系和位置别名
 - 线索、名称、时间这些查找标记
 - 身份与待批准的修改
 - 被收起轮次的位置、会话备注、当前计划
+- 每轮留下的旧对话索引，以及尚未兑现的预约想起
 - 会话是否允许直接写入，以及待确认的写入
 - 操作记录
 

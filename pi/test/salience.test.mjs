@@ -250,7 +250,7 @@ function signals(over = {}) {
   s.rescore()
 
   const rows = s.db.prepare("SELECT data FROM audit_chain WHERE kind = 'as/salience' ORDER BY seq").all()
-  check('8a 一次批量评分只记一条 as/salience', rows.length === 1, `count=${rows.length}`)
+  check('8a 判用会立刻重算这一条，批量评分再记一条', rows.length === 2, `count=${rows.length}`)
   const data = JSON.parse(rows[0].data)
   check('8b 审计里有 id 与分数', data.items.length === 1 && data.items[0].id === e.id && typeof data.items[0].score === 'number',
     rows[0].data)
@@ -259,7 +259,7 @@ function signals(over = {}) {
 
   s.rescore()
   const after = s.db.prepare("SELECT COUNT(*) AS n FROM audit_chain WHERE kind = 'as/salience'").get().n
-  check('8e 再评分一次再记一条（即使一条都没变）', after === 2, `count=${after}`)
+  check('8e 再评分一次再记一条（即使一条都没变）', after === 3, `count=${after}`)
 
   const unchanged = s.rescore()
   check('8f 幂等：相同证据下第三次一条都不改', unchanged.changed === 0, `changed=${unchanged.changed}`)

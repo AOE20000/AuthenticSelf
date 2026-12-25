@@ -43,7 +43,7 @@ import { l0Digest, renderAnchors } from './anchors'
 import { DIGEST_RULES, DOC_RULES, parseDigest, parseDocVerdict } from './digest'
 import { WRAPUP_RULES, parseWrapup } from './wrapup'
 import { PhaseGate } from './phase'
-import { looksComplex, parsePlan, PLAN_RULES } from './plan'
+import { looksComplex, parsePlan, PLAN_FIRST_PROMPT, PLAN_RULES } from './plan'
 import { applyRedactions, scrubSecrets } from './redact'
 import { resolve } from 'node:path'
 import { snapshotHtml, startViewServer, ViewRecorder } from './view.ts'
@@ -154,6 +154,14 @@ interface State {
   archiveQueriesTurn: number
   /** 本回合因积压到上限而被丢弃的写入数（记进下一条审计，免得报表撒谎）。 */
   overflowDropped: number
+  /** 本句已经要求过先立计划，避免反复打断。 */
+  planPrompted: boolean
+  /** 本轮召回过的条目，供维护取样。 */
+  lastRecalled: string[]
+  /** 身份修改刚真正写进去，下一轮要确认已经改完。 */
+  changeAppliedNotice: boolean
+  /** 身份修改被拒或升级后，下一轮把核心原则再给主 AI 看一次。 */
+  reanchor: boolean
 }
 
 /** 锚点块的开头，用来判断这个会话是不是已经注入过。 */
@@ -320,6 +328,10 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     archiveQueries: 0,
     archiveQueriesTurn: -1,
     overflowDropped: 0,
+    planPrompted: false,
+    lastRecalled: [] as string[],
+    changeAppliedNotice: false,
+    reanchor: false,
   }
   let pendingWrapup: Promise<void> | undefined
   const pendingDocs = new Set<Promise<void>>()
@@ -393,6 +405,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     asSuppress,
     asSupersede,
     asRelation,
+    asMemory,
     asAnchor,
     writeMemory,
     numEnv,
@@ -783,7 +796,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       | { timestamp?: number }
       | undefined
     const key = `anchor_sent:${firstUser?.timestamp ?? 0}`
-    if (store.getMeta(key) !== undefined) return undefined
+    if (store.getMeta(key) === '1') return undefined
 
     const anchors = store.listAnchors()
     asAudit.setMeta(key, '1')
@@ -805,6 +818,13 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     const planned = withPlan(event.messages, store.getPlan(sessionKey(state.sessionFile)))
     const messagesWithPlan = planned ?? (event.messages as unknown[])
 
+    if (state.reanchor) {
+      state.reanchor = false
+      const firstUser = messagesWithPlan.find(message => (message as { role?: string }).role === 'user') as
+        | { timestamp?: number }
+        | undefined
+      asAudit.setMeta(`anchor_sent:${firstUser?.timestamp ?? 0}`, '')
+    }
     const anchored = withAnchors(messagesWithPlan)
     const viewAfterAnchors = anchored ?? (messagesWithPlan as unknown[])
 
@@ -1036,6 +1056,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       state.rounds = 0
       state.injected.clear()
       state.dropped.clear()
+      state.planPrompted = false
 
       // 每 N 轮排一次维护（节拍按用户发言算，不按步数）
       state.userTurns += 1
@@ -1070,7 +1091,17 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     if (userSaid === '' && answer === '') return
 
     const injected = store.pendingInjections(10)
-    const pool = store.list().filter(entry => entry.state === 'active').slice(0, 20)
+    const recalledPool = store.recall(`${userSaid}\n${answer}`, 12, new Set(), { latestOnly: true })
+    const importantPool = store.list()
+      .filter(entry => entry.state === 'active')
+      .sort((left, right) => right.salience - left.salience)
+      .slice(0, 8)
+    const poolSeen = new Set<string>()
+    const pool = [...recalledPool, ...importantPool].filter(entry => {
+      if (poolSeen.has(entry.id)) return false
+      poolSeen.add(entry.id)
+      return true
+    }).slice(0, 20)
     const transcript = [
       '【用户这一句】',
       userSaid.slice(0, 600),
@@ -1173,6 +1204,19 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     if (debug) process.stderr.write('[as] gate: agent_end → 切非阻塞相\n')
     if (!gate.endTurn()) return
 
+    // 每轮结束留下轻量索引。收束只改变这一次给主 AI 看的内容，不决定以后能不能找回。
+    const sessionFile = state.sessionFile
+    if (sessionFile !== '' && (userSaid !== '' || answer !== '')) {
+      const stamp = Number((lastUser as { timestamp?: number } | undefined)?.timestamp ?? Date.now())
+      asPointer.addArchiveRefs([{
+        turn: Number(store.getMeta('turn_total') ?? 0),
+        timestamp: stamp,
+        title: (userSaid || answer).slice(0, 40),
+        chars: userSaid.length + answer.length,
+        summary: `${userSaid}\n${answer}`.trim().slice(0, 200),
+      }], sessionFile)
+    }
+
     // 不阻塞：收尾失败只是这一轮不沉淀、不预取，不补写、不猜测（§5.1）。
     // 但要留个句柄：进程退出前得等它跑完，否则 pi -p 会在写库前就退出。
     pendingWrapup = runWrapup(answer, userSaid).catch(() => undefined)
@@ -1218,9 +1262,25 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     const window = turns.slice(-maintWindow)
     if (window.length < 2) return undefined
 
-    // 记忆清单：只给 active 的最近若干条，模型按编号判 merge / supersede
-    const listed = store.list().filter(entry => entry.state === 'active').slice(0, maintMemoryWindow)
+    // 整理清单同时纳入最近注入过的、本轮召回的、一直比较重要的，以及最近写下的
+    const active = store.list().filter(entry => entry.state === 'active')
+    const byId = new Map(active.map(entry => [entry.id, entry]))
+    const listed: typeof active = []
+    const listedSeen = new Set<string>()
+    const pushListed = (id: string) => {
+      const entry = byId.get(id)
+      if (entry === undefined || listedSeen.has(id)) return
+      listedSeen.add(id)
+      listed.push(entry)
+    }
+    for (const item of store.pendingInjections(20)) pushListed(item.id)
+    for (const id of state.lastRecalled) pushListed(id)
+    for (const entry of [...active].sort((left, right) => right.salience - left.salience).slice(0, maintMemoryWindow)) {
+      pushListed(entry.id)
+    }
+    for (const entry of active.slice(0, maintMemoryWindow)) pushListed(entry.id)
     const tagPaths = store.tagStats().map(stat => `${stat.path}(${stat.count})`)
+    const twigs = store.onceTwigs()
     // 下行反馈：最近被注入过的记忆，判有没有真的被用上（用到才涨权重）
     const injected = store.pendingInjections(10)
     const anchors = store.listAnchors('L1')
@@ -1240,6 +1300,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       '',
       '现有标签（优先复用；括号里是挂了几条）：',
       tagPaths.length > 0 ? tagPaths.slice(0, 60).join('、') : '（空）',
+      '',
+      '只出现过一次的细枝（更像随手笔记，可考虑上提）：',
+      twigs.length > 0 ? twigs.map(item => `- ${item.path}`).join('\n') : '（无）',
     ].join('\n')
 
     const budget = AbortSignal.timeout(numEnv('AS_MAINT_TIMEOUT', 20000, { min: 100, int: true }))
@@ -1460,10 +1523,17 @@ export default function authenticSelf(pi: ExtensionAPI): void {
 
     // 判用：阶段一顺手完成，处理完才允许进入阶段二（沉淀）
     let used = 0
+    const usedIds = new Set<string>()
     for (const index of usages) {
       const item = injected[index - 1]
       if (item === undefined) continue
-      if (asTouch.touch(item.id)) used += 1
+      if (asTouch.touch(item.id)) {
+        used += 1
+        usedIds.add(item.id)
+      }
+    }
+    for (const item of injected) {
+      if (!usedIds.has(item.id)) asTouch.markUnused(item.id)
     }
     asAudit.clearInjections(injected.map(item => item.id))
 
@@ -1528,6 +1598,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     for (const due of store.dueChanges(Date.now(), turnTotal)) {
       const applied = asAnchor.applyChange(due.id)
       if (applied === undefined) continue
+      state.changeAppliedNotice = true
       audit.push({
         type: 'custom',
         customType: 'as/change',
@@ -1570,12 +1641,18 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     }
 
     const cue = state.cue
+    const lastUserForRecall = [...contextMessages].reverse()
+      .flatMap(message => (message as { role?: string }).role === 'user'
+        ? [(message as { content?: unknown }).content]
+        : [])
+      .map(content => extractText(content, ''))
+      .find(text => text !== '') ?? ''
+    const cueText = cue === undefined ? '' : cue.text
+    const recallCue = [lastUserForRecall, cueText].filter(text => text.trim() !== '').join('\n')
     // 冻结时 `canInject` 直接为假：本步不召回、不调旁路、不注入（省一次调用也是顺带的）。
     // 锚点 / 计划 / 剔除不在这条判断里——它们在 context 钩子里已经生效（见那里的注释）。
-    // 冻结档不注入（与 `state.frozen` 等价——同一个判断的两面，只用一处，避免双判漂移）
-    const canInject = state.policy !== 'frozen' && state.rounds < maxRounds && cue !== undefined && cue.text.length >= 20
-    // 下面几处都在 canInject 为真时才走，但 TS 不认"另一个 const 已判空"，显式取一次
-    const cueText = cue === undefined ? '' : cue.text
+    // 思考太短时，仍用用户原话去找。用户原话和思考都空，这一轮才不召回。
+    const canInject = state.policy !== 'frozen' && state.rounds < maxRounds && recallCue.trim().length >= 4
     // **直注已移除**：旁路是唯一闸门——它说注入才注入，它不可用就宁可不注入。
     // 候选多取几倍：时间已不参与排序（判读者看日期自己判），池子窄了它会看不到
     // 更新但措辞不同的那条，也就无从替换。
@@ -1585,9 +1662,20 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     // `history: true`：同槽把**现值与它的旧值**一起带出来（世界树 P-b）。
     // 不带的话，`recall` 的"同槽只出现值"会把"这个位置以前是什么"整个挡掉——
     // 更新就看起来像丢失（`09` §7）。旧值在渲染时会标成「旧值」并给区间。
-    const recalled = canInject ? store.recall(cue.text, perRecall * 3, exclude, { history: true }) : []
+    const recalled = canInject ? store.recall(recallCue, perRecall * 3, exclude, { history: true }) : []
+    state.lastRecalled = recalled.map(entry => entry.id)
     const seen = new Set(prefetched.map(entry => entry.id))
-    const picked = [...prefetched, ...recalled.filter(entry => !seen.has(entry.id))]
+    const ranked = [...prefetched, ...recalled.filter(entry => !seen.has(entry.id))]
+    const branches: string[] = []
+    const picked: typeof ranked = []
+    for (const entry of ranked) {
+      const branch = (entry.tag ?? '').split('/').slice(0, 2).join('/') || entry.id
+      if (!branches.includes(branch)) {
+        if (branches.length >= 3) continue
+        branches.push(branch)
+      }
+      picked.push(entry)
+    }
 
     // A10：已经在上下文里的，不再当记忆递一次（记录 2 末尾观察到的冗余注入）。
     // 判据是**字面前缀**，只能抓住"原话被复述"；改写（换语序、换说法）抓不住——
@@ -1640,7 +1728,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
 
     // P2-D：当本步既需要记忆旁路、又需要立计划预筛时并发调出，避免阻塞相连续串行放大首响延迟
     const bypassJob = canInject && realtimeOn
-      ? runMemoryBypass(cue.text, slots, ctx, audit)
+      ? runMemoryBypass(recallCue, slots, ctx, audit)
       : Promise.resolve(undefined)
     const planJob = shouldPlan && planAdmission.ok
       ? summarize(
@@ -1683,6 +1771,9 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       }
     }
 
+    const planNow = store.getPlan(sessionKey(planFile))
+    const needPlanFirst = looksComplex(planSeed) && planNow === undefined && state.rounds === 0
+
     // 步骤推进：`STEP <n>` 是旁路说"第 n 步已经做完、并且验过"。
     // 只由代码写 `✓`（`completeStep` 幂等：已打勾的返回 false，重复报送不会叠加）。
     // 放在立计划之后：这一轮刚立的计划同样可以带 STEP（新计划 0 步时不匹配，无害）。
@@ -1710,8 +1801,15 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       }
     }
     // `mode` / `degraded` 在长条目裁决后被补到条目上（见下方 flatMap），先声明清楚
-    type PickedEntry = (typeof basePicked)[number] & { mode?: 'full' | 'excerpt' | 'summary'; degraded?: boolean }
+    type PickedEntry = (typeof basePicked)[number] & { mode?: 'full' | 'excerpt' | 'summary'; degraded?: boolean; scheduled?: boolean; premise?: boolean }
     let finalPicked: PickedEntry[] = [...basePicked, ...linkedExtra.slice(0, linkBudget)]
+    for (const entry of [...finalPicked]) {
+      for (const premise of store.parentPremises(entry.tag, 2)) {
+        if (finalPicked.some(item => item.id === premise.id)) continue
+        if (state.injected.has(premise.id)) continue
+        finalPicked.push({ ...premise, premise: true })
+      }
+    }
 
     // 长条目裁决（D10 / §4.1）：long 不得直接塞，交旁路在 full/excerpt/summary/skip 里挑
     const longOnes = finalPicked.filter(entry => entry.span === 'long')
@@ -1769,6 +1867,29 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       })
     }
 
+    // 预约浮现：到时或线索命中时由系统注入，不走普通召回的思考门槛。
+    // 放在旁路裁决之后，避免预约被当成普通候选 DROP 掉。
+    for (const staleId of store.staleReminds()) asMemory.cancelRemind(staleId)
+    const remindHaystack = `${lastUserText}\n${cueText}`
+    const dueReminds = store.dueReminds(Date.now(), remindHaystack).slice(0, 2)
+    const firedRemindIds: string[] = []
+    for (const item of dueReminds) {
+      const existing = finalPicked.find(entry => entry.id === item.entry.id)
+      if (existing !== undefined) {
+        existing.scheduled = true
+      } else if (!state.injected.has(item.entry.id)) {
+        finalPicked.push({ ...item.entry, scheduled: true })
+      }
+      firedRemindIds.push(item.id)
+    }
+    if (firedRemindIds.length > 0) {
+      audit.push({
+        type: 'custom',
+        customType: 'as/remind',
+        data: { fired: firedRemindIds.length, ids: firedRemindIds, mode: 'due' },
+      })
+    }
+
     // 注入前二次扫描（记录 37）：写侧脱敏只管"以后写入的"，**旧条目库里仍是明文**。
     // 这里在**递出去之前**再扫一遍并净化——不改库（改历史 = 篡改"当时写下的事实"），
     // 但保证模型这次拿到的那一份是干净的。
@@ -1803,17 +1924,48 @@ export default function authenticSelf(pi: ExtensionAPI): void {
     // 视图快照：这一步模型实际拿到了什么（只读；未开查看器时直接返回）
     recordView(ctx, safePicked)
 
-    if (finalPicked.length === 0) {
+    const extraMessages: { type: 'custom_message'; customType: string; content: string; display: false }[] = []
+    if (needPlanFirst && !state.planPrompted) {
+      state.planPrompted = true
+      extraMessages.push({
+        type: 'custom_message',
+        customType: 'as/plan',
+        content: PLAN_FIRST_PROMPT,
+        display: false,
+      })
+      audit.push({ type: 'custom', customType: 'as/plan', data: { action: 'need_plan' } })
+    } else if (planNow !== undefined && state.rounds === 0 && shouldPlan) {
+      extraMessages.push({
+        type: 'custom_message',
+        customType: 'as/plan',
+        content: '计划已经写下。先按计划推进，再继续作答。',
+        display: false,
+      })
+    }
+    if (state.changeAppliedNotice) {
+      state.changeAppliedNotice = false
+      extraMessages.push({
+        type: 'custom_message',
+        customType: 'as/change',
+        content: '刚才受理的身份调整已经生效。',
+        display: false,
+      })
+    }
+
+    if (finalPicked.length === 0 && extraMessages.length === 0) {
       chainAudit(audit)
       return audit.length > 0 ? { entries: audit as never[] } : undefined
     }
 
-    state.rounds += 1
-    for (const entry of finalPicked) state.injected.add(entry.id)
-    // 只记账：注入本身不涨权重，等维护旁路判"有没有被用上"
-    asAudit.logInjection(finalPicked.map(entry => entry.id))
+    if (finalPicked.length > 0) {
+      state.rounds += 1
+      for (const entry of finalPicked) state.injected.add(entry.id)
+      for (const remindId of firedRemindIds) asMemory.fulfillRemind(remindId)
+      // 只记账：注入本身不涨权重，等维护旁路判"有没有被用上"
+      asAudit.logInjection(finalPicked.map(entry => entry.id))
+    }
 
-    const text = render(safePicked, state.rounds)
+    const text = finalPicked.length > 0 ? render(safePicked, state.rounds) : ''
     // 排定了续步：agent 循环会再开一圈，相位门要认得它（否则第一圈结束时就被切到非阻塞）
     state.continueScheduled = true
     chainAudit(audit)
@@ -1821,7 +1973,7 @@ export default function authenticSelf(pi: ExtensionAPI): void {
       entries: [
         ...audit,
         // 审计条目：只有结构，不占模型上下文，但进存档
-        {
+        ...(finalPicked.length === 0 ? [] : [{
           type: 'custom',
           customType: 'as/injection',
           data: {
@@ -1832,14 +1984,15 @@ export default function authenticSelf(pi: ExtensionAPI): void {
             // 被裁决降级（或超预算降级）的条目，逐条记进审计
             degraded: finalPicked.filter(entry => entry.span === 'long' && entry.mode !== 'full').map(entry => entry.id),
           },
-        },
+        }]),
         // 真正递给模型的注入
-        {
+        ...(text === '' ? [] : [{
           type: 'custom_message',
           customType: 'as/memory',
           content: text,
           display: false,
-        },
+        }]),
+        ...extraMessages,
       ],
       continue: true,
     }

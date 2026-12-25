@@ -6,7 +6,7 @@
  * | 层 | 承载 | 谁能改 |
  * |---|---|---|
  * | L0 核心价值 | **编译进代码**的常量与硬校验，不进存储 | 无人，只能改代码 |
- * | L1 身份叙事 | 版本化记录，append-only | change_intent + 审批（未实现）→ 当前只允许人工 |
+ * | L1 身份叙事 | 版本化记录，append-only | 主 AI 申请 + 审批 + 冷却；人可撤销 |
  *
  * 「L0 不进存储」是关键：一旦它可被写入，任何"只读"承诺都只是约定。
  */
@@ -58,20 +58,21 @@ export function renderAnchors(anchors: readonly { level: string; text: string }[
   const lines = [
     '以下是本系统的核心锚点。它们不是用户的新请求，也不是待办事项，只作为判断背景。',
     '',
-    `【L0 身份】${L0.identity}`,
-    '【L0 价值】',
+    `【核心身份】${L0.identity}`,
+    '【核心原则】',
     ...L0.values.map(value => `- ${value}`),
   ]
   const l1 = anchors.filter(anchor => anchor.level === 'L1')
   const l2 = anchors.filter(anchor => anchor.level === 'L2')
   if (l1.length > 0) {
-    lines.push('', '【L1 长期事实】')
+    lines.push('', '【长期事实】')
     for (const anchor of l1) lines.push(`- ${anchor.text}`)
   }
   if (l2.length > 0) {
-    lines.push('', '【L2 表达风格】')
+    lines.push('', '【表达风格】')
     for (const anchor of l2) lines.push(`- ${anchor.text}`)
   }
-  lines.push('', '若与当前对话无关，忽略即可；不要复述这些锚点本身。')
+  lines.push('', '遇到复杂的事，先把目标和步骤想清楚，再继续作答。')
+  lines.push('若与当前对话无关，忽略即可；不要复述这些内容本身。')
   return lines.join('\n')
 }

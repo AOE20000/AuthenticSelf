@@ -388,7 +388,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
       const parts = (args ?? '').trim().split(/\s+/u).filter(Boolean)
       if (parts[0] === 'create' && parts[1] !== undefined) {
         const id = asTree.ensureTree(parts[1])
-        notify(ctx, id === undefined ? `建树失败（名重、超 7 字或为空）：${parts[1]}` : `已建树：${parts[1]}（${id}）`, 'info')
+        notify(ctx, id === undefined ? `建树失败（名重、名字太长或为空）：${parts[1]}` : `已建树：${parts[1]}（${id}）`, 'info')
         return
       }
       const reachable = store.reachableTrees()
@@ -400,7 +400,32 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandsDeps): void {
           : `挂于 ${store.globalPathOf(m.parentTagId) ?? m.parentTagId}${m.readonly ? ' [只读]' : ''}`
         return `  - ${t.name} (${t.id})｜${reachable.has(t.id) ? '可达' : '不可达'}｜${mountText}`
       })
-      notify(ctx, [`世界树（共 ${lines.length} 棵）：`, ...lines].join('\n'), 'info')
+      const twigs = store.onceTwigs()
+      const twigLines = twigs.length === 0
+        ? []
+        : ['只出现过一次的细枝：', ...twigs.map(item => `  - ${item.path}`)]
+      notify(ctx, [`世界树（共 ${lines.length} 棵）：`, ...lines, ...twigLines].join('\n'), 'info')
+    },
+  })
+
+  pi.registerCommand('as-alias', {
+    description: '管理位置别名（/as-alias | add <别名> <路径> | remove <别名>）',
+    handler: async (args: string, ctx: unknown) => {
+      const parts = (args ?? '').trim().split(/\s+/u).filter(Boolean)
+      if (parts[0] === 'add' && parts[1] !== undefined && parts[2] !== undefined) {
+        const ok = asRelation.addAlias(parts[1], parts.slice(2).join('/'))
+        notify(ctx, ok ? `已记下别名：${parts[1]}` : `别名没记下：${parts[1]}（路径要先存在，别名不能带斜杠）`, ok ? 'info' : 'warn')
+        return
+      }
+      if (parts[0] === 'remove' && parts[1] !== undefined) {
+        const ok = asRelation.removeAlias(parts[1])
+        notify(ctx, ok ? `已去掉别名：${parts[1]}` : `没有这条别名：${parts[1]}`, 'info')
+        return
+      }
+      const aliases = store.listAliases()
+      notify(ctx, aliases.length === 0
+        ? '还没有位置别名。用法：/as-alias add <别名> <路径>'
+        : aliases.map(item => `- ${item.alias} → ${item.path}`).join('\n'), 'info')
     },
   })
 

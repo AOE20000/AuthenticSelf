@@ -150,6 +150,8 @@ export interface SalienceSignals {
   trust: number
   /** 参与了几条联想边（两个方向都数）。省略按 0。 */
   linkDegree?: number
+  /** 被注入但没有用上的次数。省略按 0。 */
+  unusedCount?: number
   /** 基准时刻，默认 `Date.now()`；显式传入便于测试与回放。 */
   now?: number
 }
@@ -203,6 +205,7 @@ export function scoreSalience(signals: SalienceSignals): SalienceScore {
   const now = signals.now ?? Date.now()
   const useCount = Math.max(0, Math.floor(Number.isFinite(signals.useCount) ? signals.useCount : 0))
   const linkDegree = Math.max(0, Math.floor(signals.linkDegree ?? 0))
+  const unusedCount = Math.max(0, Math.floor(signals.unusedCount ?? 0))
   const pinned = signals.pinned === true
   const trust = clamp01(signals.trust)
 
@@ -213,7 +216,9 @@ export function scoreSalience(signals: SalienceSignals): SalienceScore {
   // 连接：只给用过的条目，饱和在 LINK_CAP
   const linkGain = useCount > 0 ? LINK_GAIN * Math.min(linkDegree, LINK_CAP) / LINK_CAP : 0
 
-  const evidence = SALIENCE_BASE + usedGain + linkGain
+  // 注入了却没用上：单独记账，按递减幅度下调，不靠闲置慢慢沉
+  const unusedPenalty = unusedCount > 0 ? 0.08 * (1 - 0.5 ** (unusedCount / 3)) : 0
+  const evidence = SALIENCE_BASE + usedGain + linkGain - unusedPenalty
 
   // 闲置：从"最后一次被用"算起；没用过就从写入算起。时钟回拨（now < 基准）按 0 处理
   const anchor = signals.lastUsedAt ?? signals.tStart
@@ -228,6 +233,7 @@ export function scoreSalience(signals: SalienceSignals): SalienceScore {
 
   const parts = [`${signals.origin || 'unknown'} 基线`]
   if (useCount > 0) parts.push(`判用×${useCount}`)
+  if (unusedCount > 0) parts.push(`未用×${unusedCount}`)
   if (linkGain > 0) parts.push(`连接×${linkDegree}`)
   if (pinned) parts.push('钉住')
   if (capped) parts.push(`可信上限 ${ceiling.toFixed(2)}`)

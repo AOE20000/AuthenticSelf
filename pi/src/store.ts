@@ -15,6 +15,7 @@ import { scrubDeep, scrubSecrets } from './redact.ts'
 import { SALIENCE_FLOOR, scoreSalience } from './salience.ts'
 import { defaultDbPath, normalizeProfileName } from './profile.ts'
 import { overlaps, parseTimeExpression } from './facet.ts'
+import { cueHits } from './intent.ts'
 
 export { defaultDbPath, normalizeProfileName }
 
@@ -116,6 +117,8 @@ const METHOD_CAPABILITY = {
   pruneTag: 'relation.write',
   addFacet: 'relation.write',
   approveFacet: 'relation.write',
+  addAlias: 'relation.write',
+  removeAlias: 'relation.write',
   // 剔除
   addRedaction: 'redaction.write',
   suppressDerived: 'redaction.write',
@@ -144,8 +147,12 @@ const METHOD_CAPABILITY = {
   // 记忆侧的旁支簿记：轮次标记与下一轮预取
   markTurn: 'memory.write',
   unmarkTurn: 'memory.write',
+  markUnused: 'memory.touch',
   setPrefetch: 'memory.write',
   takePrefetch: 'memory.write',
+  addRemind: 'memory.write',
+  fulfillRemind: 'memory.write',
+  cancelRemind: 'memory.write',
 } as const
 
 /**
@@ -164,6 +171,9 @@ const READ_METHODS = [
   'entryTags', 'verifyEntryTag',
   'trees', 'treeOf', 'mounts', 'globalPathOf', 'reachableTrees', 'resolveTag',
   'facetsOf', 'listFacets',
+  'listReminds', 'dueReminds', 'staleReminds', 'getEntry',
+  'parentPremises', 'recentChangeCount',
+  'listAliases', 'resolveAliasPath', 'findByName', 'onceTwigs',
 ] as const
 
 /** 写方法名 → 能力。 */
@@ -277,7 +287,9 @@ export interface PendingWrite {
  * 不设层数上限、不设标签总数上限——那是自动归类机制的活。
  * 但一条标签必须短：长了就不再是"位置"，而是一句描述，树会退化成摘要。
  */
-const MAX_TAG_CHARS = 7
+const MAX_TAG_CHARS = 16
+/** 整条路径的字数上限。限制路径，不再只卡每一段。 */
+const MAX_PATH_CHARS = 48
 
 /**
  * 世界树的根，固定为「记忆」。
@@ -445,7 +457,8 @@ CREATE TABLE IF NOT EXISTS memory_entry (
   pinned       INTEGER NOT NULL DEFAULT 0,
   doc_verdict  TEXT NOT NULL DEFAULT '',
   doc_reason   TEXT NOT NULL DEFAULT '',
-  use_count    INTEGER NOT NULL DEFAULT 0
+  use_count    INTEGER NOT NULL DEFAULT 0,
+  unused_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_entry_state ON memory_entry (state, t_start);
 
@@ -668,6 +681,27 @@ CREATE TABLE IF NOT EXISTS entry_facet (
 );
 CREATE INDEX IF NOT EXISTS idx_facet_entry ON entry_facet (entry_id, state);
 CREATE INDEX IF NOT EXISTS idx_facet_kind_val ON entry_facet (kind, state, value);
+
+-- 预约想起：主 AI 要求到时再想起，或遇到某条线索再想起。到期或命中后由系统注入。
+CREATE TABLE IF NOT EXISTS scheduled_remind (
+  id         TEXT PRIMARY KEY,
+  entry_id   TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  due_at     INTEGER NOT NULL DEFAULT 0,
+  cue        TEXT NOT NULL DEFAULT '',
+  say        TEXT NOT NULL DEFAULT '',
+  status     TEXT NOT NULL DEFAULT 'pending',
+  created    INTEGER NOT NULL,
+  fired_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_remind_status ON scheduled_remind (status, due_at);
+
+-- 位置别名：只解析、不建节点。写入和查找时把别名收成真实路径。
+CREATE TABLE IF NOT EXISTS tag_alias (
+  alias   TEXT PRIMARY KEY,
+  path    TEXT NOT NULL,
+  created INTEGER NOT NULL
+);
 `
 
 export interface MemoryEntry {
@@ -853,6 +887,9 @@ export class Store {
     }
     if (!columns.some(column => column.name === 'last_used')) {
       this.db.exec('ALTER TABLE memory_entry ADD COLUMN last_used INTEGER')
+    }
+    if (!columns.some(column => column.name === 'unused_count')) {
+      this.db.exec('ALTER TABLE memory_entry ADD COLUMN unused_count INTEGER NOT NULL DEFAULT 0')
     }
     // `t_end`（`01` §4.1 的 `t.end`）：0 表示"还没结束"。
     // 老库没有这一列，补上时已有的行一律取 0——不回溯猜"它什么时候被取代"：
@@ -1351,6 +1388,7 @@ export class Store {
     globalPath: string
     readonly: boolean
   } | undefined {
+    globalPath = this.resolveAliasPath(globalPath)
     let segments = globalPath.split('/').map(part => part.trim()).filter(part => part !== '')
     if (segments.length === 0) return undefined
     if (segments[0] !== ROOT_TAG) segments = [ROOT_TAG, ...segments]
@@ -1863,6 +1901,19 @@ export class Store {
           }
           if (tagHit) break
         }
+        if (!tagHit) {
+          for (const alias of this.listAliases()) {
+            if (alias.alias.length >= 2 && lowerCue.includes(alias.alias.toLowerCase())) {
+              for (const path of allPaths) {
+                if (path === alias.path || path.startsWith(`${alias.path}/`) || alias.path.startsWith(`${path}/`)) {
+                  tagHit = true
+                  break
+                }
+              }
+            }
+            if (tagHit) break
+          }
+        }
         // 通道三（索引化 facet：cue / entity 取 1.0，时间区间重叠取 0.6）
         let facetRel = 0
         for (const f of facetsByEntry.get(row.id) ?? []) {
@@ -2038,6 +2089,8 @@ export class Store {
    */
   ensureTag(rawPath: string, treeId: string = MAIN_TREE): string | undefined {
     if (treeId !== MAIN_TREE && this.isTreeReadonly(treeId)) return undefined
+    rawPath = this.resolveAliasPath(rawPath)
+    if (textLength(rawPath.replace(/\//gu, '')) > MAX_PATH_CHARS) return undefined
     // 树的根名决定前缀（`09` §8）：主树是「记忆」，子树是它自己的名字。
     // 树不存在就拒绝——**不自动建树**，与"父级不自动创建"同一条理由（记录 10）。
     const rootName = treeId === MAIN_TREE ? ROOT_TAG : this.treeName(treeId)
@@ -2192,6 +2245,102 @@ export class Store {
   }
 
   /**
+   * 把别名收成真实路径。别名只解析，不建节点。
+   * 整段是别名，或第一段是别名时生效。
+   */
+  resolveAliasPath(rawPath: string): string {
+    const trimmed = rawPath.trim()
+    if (trimmed === '') return ''
+    const whole = this.db.prepare('SELECT path FROM tag_alias WHERE alias = ?').get(trimmed) as unknown as
+      | { path: string }
+      | undefined
+    if (whole !== undefined) return whole.path
+    const segments = trimmed.split('/').map(part => part.trim()).filter(part => part !== '')
+    if (segments.length === 0) return trimmed
+    const head = this.db.prepare('SELECT path FROM tag_alias WHERE alias = ?').get(segments[0]) as unknown as
+      | { path: string }
+      | undefined
+    if (head === undefined) return trimmed
+    return [head.path, ...segments.slice(1)].join('/')
+  }
+
+  /** 现有别名。 */
+  listAliases(): { alias: string; path: string; created: number }[] {
+    const rows = this.db.prepare('SELECT alias, path, created FROM tag_alias ORDER BY alias').all() as unknown as {
+      alias: string
+      path: string
+      created: number
+    }[]
+    return rows.map(row => ({ alias: row.alias, path: row.path, created: Number(row.created) }))
+  }
+
+  /**
+   * 记下一条别名。目标路径必须已经存在。别名不建节点。
+   * @returns 是否记下。
+   */
+  addAlias(alias: string, path: string): boolean {
+    const name = alias.trim()
+    if (name === '' || name.includes('/')) return false
+    const resolved = this.resolveTag(path)
+    if (resolved === undefined) return false
+    if (this.db.prepare('SELECT 1 FROM tag WHERE path = ?').get(name) !== undefined) return false
+    this.db.prepare('INSERT OR REPLACE INTO tag_alias (alias, path, created) VALUES (?, ?, ?)')
+      .run(name, resolved.path, Date.now())
+    return true
+  }
+
+  /** 去掉一条别名。 */
+  removeAlias(alias: string): boolean {
+    const result = this.db.prepare('DELETE FROM tag_alias WHERE alias = ?').run(alias.trim())
+    return Number(result.changes) > 0
+  }
+
+  /**
+   * 按名字找记忆：先对位置名和别名，再对正文里独特的称呼。
+   * 对上多条时全部返回，由调用方决定要不要反问。
+   */
+  findByName(name: string): MemoryEntry[] {
+    const needle = name.trim()
+    if (needle === '') return []
+    const path = this.resolveAliasPath(needle)
+    const slot = this.activeInSlot(path) ?? this.activeInSlot(normalizeTagPath(path))
+    if (slot !== undefined) return [slot]
+
+    const leafHits = this.db.prepare(`
+      SELECT m.*, t.path AS tag_path FROM memory_entry m JOIN tag t ON t.id = m.tag_id
+      WHERE m.state = 'active' AND (t.path = ? OR t.path LIKE '%/' || ?)
+    `).all(needle, needle) as unknown as Row[]
+    if (leafHits.length > 0) return leafHits.map(row => toEntry(row))
+
+    const textHits = this.list().filter(entry =>
+      entry.state === 'active' && entry.text.includes(needle),
+    )
+    return textHits
+  }
+
+  /**
+   * 只出现过一次的细枝：叶子位置上恰好一条仍有效的记忆。
+   * 根和兜底位置不算。
+   */
+  onceTwigs(): { path: string; text: string }[] {
+    const tags = this.db.prepare('SELECT id, path FROM tag ORDER BY path').all() as unknown as { id: string; path: string }[]
+    const children = new Set(
+      tags
+        .map(tag => tag.path.includes('/') ? tag.path.slice(0, tag.path.lastIndexOf('/')) : '')
+        .filter(path => path !== ''),
+    )
+    const out: { path: string; text: string }[] = []
+    for (const tag of tags) {
+      if (tag.path === ROOT_TAG || children.has(tag.path) || isCatchAll(tag.path)) continue
+      const rows = this.db.prepare(
+        "SELECT text FROM memory_entry WHERE tag_id = ? AND state = 'active'",
+      ).all(tag.id) as unknown as { text: string }[]
+      if (rows.length === 1) out.push({ path: tag.path, text: rows[0].text })
+    }
+    return out
+  }
+
+  /**
    * 给某一轮打标。**这是维护旁路的职责**，压缩侧只读不写。
    * @param anchorTs - 该轮首条用户消息的 timestamp。
    * @param reason - 标记原因，压缩与审计都用它。
@@ -2253,10 +2402,22 @@ export class Store {
   touch(id: string): boolean {
     const result = this.db.prepare(`
       UPDATE memory_entry
-      SET use_count = use_count + 1, last_used = ?, salience = MIN(1.0, salience + 0.05)
+      SET use_count = use_count + 1, last_used = ?
       WHERE id = ?
     `).run(Date.now(), id)
-    return Number(result.changes) > 0
+    if (Number(result.changes) === 0) return false
+    this.rescore({ id })
+    return true
+  }
+
+  /** 注入了却没用上：单独记下来，再按完整规则重算这一条。 */
+  markUnused(id: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE memory_entry SET unused_count = unused_count + 1 WHERE id = ?
+    `).run(id)
+    if (Number(result.changes) === 0) return false
+    this.rescore({ id })
+    return true
   }
 
   /**
@@ -2369,31 +2530,48 @@ export class Store {
    * @param options.limit - 一次最多评几条（按写入时间倒序），默认 200。
    * @returns `scanned` 是读了几条；`changes` 是真正变了的条目（含旧值、新值、理由）。
    */
-  rescore(options: { now?: number; limit?: number } = {}): {
+  rescore(options: { now?: number; limit?: number; id?: string } = {}): {
     scanned: number
     changed: number
     changes: { id: string; from: number; to: number; reason: string }[]
     at: number
   } {
     const now = options.now ?? Date.now()
-    const limit = options.limit ?? 200
+    const limit = options.limit
+    const onlyId = options.id
 
     // 连接数在这里一次算完：逐条去查 `memory_link` 会变成 N+1 次查询，
     // 而评分是每 N 轮跑一次的全库动作，代价要可预期。
     // 两个方向都数（`addLink` 建的是双向边，所以一条显式边会贡献 2）。
-    const rows = this.db.prepare(`
-      SELECT m.id, m.origin, m.trust, m.t_start, m.pinned, m.use_count, m.last_used, m.salience,
-        (SELECT COUNT(*) FROM memory_link l WHERE l.from_id = m.id OR l.to_id = m.id) AS link_degree
-      FROM memory_entry m
-      WHERE m.state = 'active'
-      ORDER BY m.t_start DESC LIMIT ?
-    `).all(limit) as unknown as {
+    const rows = (onlyId === undefined
+      ? (limit === undefined
+        ? this.db.prepare(`
+            SELECT m.id, m.origin, m.trust, m.t_start, m.pinned, m.use_count, m.unused_count, m.last_used, m.salience,
+              (SELECT COUNT(*) FROM memory_link l WHERE l.from_id = m.id OR l.to_id = m.id) AS link_degree
+            FROM memory_entry m
+            WHERE m.state = 'active'
+            ORDER BY m.t_start DESC
+          `).all()
+        : this.db.prepare(`
+            SELECT m.id, m.origin, m.trust, m.t_start, m.pinned, m.use_count, m.unused_count, m.last_used, m.salience,
+              (SELECT COUNT(*) FROM memory_link l WHERE l.from_id = m.id OR l.to_id = m.id) AS link_degree
+            FROM memory_entry m
+            WHERE m.state = 'active'
+            ORDER BY m.t_start DESC LIMIT ?
+          `).all(limit))
+      : this.db.prepare(`
+          SELECT m.id, m.origin, m.trust, m.t_start, m.pinned, m.use_count, m.unused_count, m.last_used, m.salience,
+            (SELECT COUNT(*) FROM memory_link l WHERE l.from_id = m.id OR l.to_id = m.id) AS link_degree
+          FROM memory_entry m
+          WHERE m.state = 'active' AND m.id = ?
+        `).all(onlyId)) as unknown as {
       id: string
       origin: string
       trust: number
       t_start: number
       pinned: number
       use_count: number
+      unused_count: number
       last_used: number | null
       salience: number
       link_degree: number
@@ -2415,6 +2593,7 @@ export class Store {
         // 污点是关系图的函数，把它固化进这一列等于让"加边"改了"权重事实"。
         trust: Number(row.trust),
         linkDegree: Number(row.link_degree ?? 0),
+        unusedCount: Number(row.unused_count ?? 0),
         now,
       })
       const from = Number(row.salience)
@@ -3081,6 +3260,154 @@ export class Store {
       .all(turn) as unknown as Row[]
     this.db.prepare('DELETE FROM prefetch WHERE turn = ?').run(turn)
     return rows.map(row => toEntry(row))
+  }
+
+  /**
+   * 读到很具体的记忆时，带上上级位置的当前说法。
+   * 只取主要位置路径上的祖先，不把整棵树铺开。
+   */
+  parentPremises(tagPath: string | undefined, limit = 2): MemoryEntry[] {
+    if (tagPath === undefined || tagPath.trim() === '') return []
+    const parts = tagPath.split('/').filter(part => part !== '')
+    if (parts.length < 3) return []
+    const found: MemoryEntry[] = []
+    for (let depth = parts.length - 1; depth >= 2 && found.length < limit; depth -= 1) {
+      const parent = parts.slice(0, depth).join('/')
+      const entry = this.activeInSlot(parent)
+      if (entry !== undefined) found.push(entry)
+    }
+    return found
+  }
+
+  /** 最近一段时间内提出过多少次身份修改。 */
+  recentChangeCount(withinMs: number, now = Date.now()): number {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS n FROM pending_change WHERE created >= ?',
+    ).get(now - withinMs) as unknown as { n: number }
+    return Number(row.n)
+  }
+
+  /** 按 id 取一条记忆。没有这条时为 undefined。 */
+  getEntry(id: string): MemoryEntry | undefined {
+    const row = this.db.prepare(
+      'SELECT m.*, t.path AS tag_path FROM memory_entry m LEFT JOIN tag t ON t.id = m.tag_id WHERE m.id = ?',
+    ).get(id) as unknown as Row | undefined
+    return row === undefined ? undefined : toEntry(row)
+  }
+
+  /**
+   * 记下一条预约想起。到时或线索命中后由系统注入，不在申请当场调出。
+   * @returns 预约 id；条目不存在、线索太短或种类不对时为 undefined。
+   */
+  addRemind(request: {
+    entryId: string
+    kind: 'at' | 'when'
+    dueAt?: number
+    cue?: string
+    say?: string
+  }): string | undefined {
+    const entry = this.getEntry(request.entryId)
+    if (entry === undefined) return undefined
+    if (entry.state === 'suppressed') return undefined
+    const cue = scrubSecrets((request.cue ?? '').trim()).text
+    if (request.kind === 'when' && cue.replace(/\s+/gu, '').length < 2) return undefined
+    if (request.kind === 'at' && (!Number.isFinite(request.dueAt) || (request.dueAt ?? 0) <= 0)) return undefined
+    this.counter += 1
+    const id = `r-${Date.now().toString(36)}-${this.counter}`
+    this.db.prepare(`INSERT INTO scheduled_remind
+      (id, entry_id, kind, due_at, cue, say, status, created, fired_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, 0)`).run(
+      id,
+      request.entryId,
+      request.kind,
+      request.kind === 'at' ? Number(request.dueAt) : 0,
+      request.kind === 'when' ? cue : '',
+      scrubSecrets((request.say ?? '').trim()).text.slice(0, 120),
+      Date.now(),
+    )
+    return id
+  }
+
+  /** 尚未兑现的预约。 */
+  listReminds(status = 'pending'): {
+    id: string
+    entryId: string
+    kind: 'at' | 'when'
+    dueAt: number
+    cue: string
+    say: string
+    status: string
+    created: number
+  }[] {
+    const rows = this.db.prepare(
+      `SELECT id, entry_id, kind, due_at, cue, say, status, created
+       FROM scheduled_remind WHERE status = ? ORDER BY created`,
+    ).all(status) as unknown as {
+      id: string
+      entry_id: string
+      kind: string
+      due_at: number
+      cue: string
+      say: string
+      status: string
+      created: number
+    }[]
+    return rows.map(row => ({
+      id: row.id,
+      entryId: row.entry_id,
+      kind: row.kind === 'when' ? 'when' : 'at',
+      dueAt: Number(row.due_at),
+      cue: row.cue,
+      say: row.say,
+      status: row.status,
+      created: Number(row.created),
+    }))
+  }
+
+  /**
+   * 这一轮该浮现的预约：到时的，或线索已经出现的。
+   * 条目没了或已被淡化的不返回，由调用方取消。
+   */
+  dueReminds(now: number, haystack: string): {
+    id: string
+    kind: 'at' | 'when'
+    entry: MemoryEntry
+  }[] {
+    const due: { id: string; kind: 'at' | 'when'; entry: MemoryEntry }[] = []
+    for (const item of this.listReminds('pending')) {
+      const entry = this.getEntry(item.entryId)
+      if (entry === undefined || entry.state === 'suppressed') continue
+      const timeHit = item.kind === 'at' && item.dueAt > 0 && item.dueAt <= now
+      const cueHit = item.kind === 'when' && cueHits(item.cue, haystack)
+      if (timeHit || cueHit) due.push({ id: item.id, kind: item.kind, entry })
+    }
+    return due
+  }
+
+  /** 条目已经不能再出现的预约。只读，取消由调用方执行。 */
+  staleReminds(): string[] {
+    return this.listReminds('pending')
+      .filter(item => {
+        const entry = this.getEntry(item.entryId)
+        return entry === undefined || entry.state === 'suppressed'
+      })
+      .map(item => item.id)
+  }
+
+  /** 预约已经注入，标成完成。 */
+  fulfillRemind(id: string): boolean {
+    const result = this.db.prepare(
+      `UPDATE scheduled_remind SET status = 'done', fired_at = ? WHERE id = ? AND status = 'pending'`,
+    ).run(Date.now(), id)
+    return Number(result.changes) > 0
+  }
+
+  /** 预约不再有效，取消。 */
+  cancelRemind(id: string): boolean {
+    const result = this.db.prepare(
+      `UPDATE scheduled_remind SET status = 'cancelled' WHERE id = ? AND status = 'pending'`,
+    ).run(id)
+    return Number(result.changes) > 0
   }
 
   /**

@@ -39,6 +39,10 @@ export interface InjectItem {
   state?: string
   /** 该条不再是现值的时刻（`t_end`）。只在渲染区间时用；0 / 省略表示"还没结束"。 */
   tEnd?: number
+  /** 这是预约到期或线索命中后浮现的，不是这一轮普通召回。 */
+  scheduled?: boolean
+  /** 这是具体记忆带上来的上级前提。 */
+  premise?: boolean
 }
 
 /** 超过这个长度就截断（节选）。 */
@@ -145,7 +149,11 @@ export function render(entries: readonly InjectItem[], round: number): string {
       : mode === 'full' || entry.text.length <= EXCERPT_CHARS
         ? entry.text
         : `${entry.text.slice(0, EXCERPT_CHARS)}…`
-    const base = mode === 'summary' ? '记忆·摘要' : mode === 'excerpt' ? '记忆·节选' : '记忆'
+    const base = entry.scheduled === true
+      ? '记忆·预约'
+      : entry.premise === true
+        ? '记忆·前提'
+        : mode === 'summary' ? '记忆·摘要' : mode === 'excerpt' ? '记忆·节选' : '记忆'
     const mark = `${base}${stateMark(entry.state)}`
     const trust = entry.confidence >= 0.7 ? '高' : '低'
     return `[${mark}｜${periodLabel(entry)}｜来源:${entry.origin}｜置信:${trust}] ${text}`
