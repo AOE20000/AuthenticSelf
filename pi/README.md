@@ -140,4 +140,4 @@ npm test
 
 ## 许可
 
-MIT。见 [`LICENSE`](LICENSE)。
+MITNC-1.1。见 [`LICENSE`](LICENSE)。
